@@ -140,6 +140,22 @@ TRAINER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "set_role_providers",
+        "description": "Assign one or multiple saved AI providers to a specific role pool: 'training' (normal training/grading/chat) or 'code_fix' (inspecting code and opening GitHub PRs via propose_code_fix).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string", "description": "'training' or 'code_fix'"},
+                "providers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of saved provider names in priority order (can include 'inherit' for Daz's active provider, or [] to clear).",
+                },
+            },
+            "required": ["role", "providers"],
+        },
+    },
+    {
         "name": "remove_ai_provider",
         "description": "Delete a saved Trainer AI provider by name.",
         "parameters": {
@@ -335,6 +351,117 @@ class TrainerBot:
                 return p
         return self.memory.get_active_provider()
 
+    def _load_provider_pools(self) -> dict[str, list[str]]:
+        raw = self.memory.recall("_trainer_provider_pools").get("value")
+        default = {"training": [], "code_fix": []}
+        if not raw:
+            return default
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {
+                    "training": [str(x) for x in (data.get("training") or []) if str(x).strip()],
+                    "code_fix": [str(x) for x in (data.get("code_fix") or []) if str(x).strip()],
+                }
+        except Exception:
+            pass
+        return default
+
+    def _save_provider_pools(self, pools: dict[str, list[str]]) -> None:
+        self.memory.remember("_trainer_provider_pools", json.dumps(pools, ensure_ascii=False))
+
+    def set_role_providers(self, role: str, provider_names: list[str] | str) -> dict[str, Any]:
+        clean_role = (role or "").strip().lower()
+        if clean_role not in {"training", "code_fix"}:
+            return {"error": "Role must be 'training' or 'code_fix'."}
+        if isinstance(provider_names, str):
+            raw_list = [x.strip() for x in re.split(r"[,\s]+", provider_names) if x.strip()]
+        else:
+            raw_list = [str(x).strip() for x in provider_names if str(x).strip()]
+
+        if len(raw_list) == 1 and raw_list[0].lower() in {"clear", "none", "reset", "default"}:
+            raw_list = []
+
+        saved = self._load_trainer_providers()
+        by_lower = {str(p.get("name", "")).lower(): str(p.get("name", "")) for p in saved}
+        resolved: list[str] = []
+        missing: list[str] = []
+        for item in raw_list:
+            low = item.lower()
+            if low in {"inherit", "daz", "default", "shared"}:
+                if "inherit" not in resolved:
+                    resolved.append("inherit")
+            elif low in by_lower:
+                canon = by_lower[low]
+                if canon not in resolved:
+                    resolved.append(canon)
+            else:
+                missing.append(item)
+
+        if missing:
+            return {
+                "error": f"Unknown provider(s): {', '.join(missing)}",
+                "available": [p.get("name") for p in saved] + ["inherit"],
+            }
+
+        pools = self._load_provider_pools()
+        pools[clean_role] = resolved
+        self._save_provider_pools(pools)
+        return {"status": "updated", "role": clean_role, "selected": resolved, "pools": pools}
+
+    def _get_providers_for_role(self, role: str) -> list[dict[str, Any]]:
+        clean_role = "code_fix" if role == "code_fix" else "training"
+        pools = self._load_provider_pools()
+        names = pools.get(clean_role) or []
+        saved = self._load_trainer_providers()
+        by_lower = {str(p.get("name", "")).lower(): p for p in saved}
+        daz_active = self.memory.get_active_provider()
+
+        candidates: list[dict[str, Any]] = []
+        for name in names:
+            if name.lower() == "inherit":
+                if daz_active:
+                    candidates.append(daz_active)
+            elif name.lower() in by_lower:
+                candidates.append(by_lower[name.lower()])
+
+        if not candidates:
+            fallback = self._get_trainer_provider()
+            if fallback:
+                candidates.append(fallback)
+        return candidates
+
+    def _generate_with_pool(
+        self,
+        role: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+    ) -> Any:
+        candidates = self._get_providers_for_role(role)
+        if not candidates:
+            raise RuntimeError("No AI provider configured for Trainer.")
+        last_exc: Exception | None = None
+        last_resp = None
+        for idx, prov in enumerate(candidates):
+            try:
+                resp = self.llm.generate(
+                    provider=prov,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tool_schemas=tool_schemas,
+                )
+                last_resp = resp
+                if (resp.text or "").strip() or resp.tool_calls:
+                    return resp
+                logger.warning("Provider %s (%s) returned empty response; trying next in %s pool", prov.get("name"), idx, role)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Provider %s failed in %s pool: %s", prov.get("name"), role, exc)
+        if last_resp is not None:
+            return last_resp
+        raise last_exc or RuntimeError(f"All providers in '{role}' pool failed.")
+
     def add_ai_provider(
         self,
         base_url: str,
@@ -395,6 +522,7 @@ class TrainerBot:
                 "model": (active_custom or daz_active or {}).get("model", "none"),
                 "base_url": (active_custom or daz_active or {}).get("base_url", ""),
             },
+            "pools": self._load_provider_pools(),
             "trainer_providers": [
                 {k: v for k, v in p.items() if k != "api_key"} for p in providers
             ],
@@ -679,8 +807,8 @@ class TrainerBot:
                 "Output ONLY JSON: {\"prompt\": \"...\", \"expected\": \"...\"}"
             )
             try:
-                resp = self.llm.generate(
-                    provider=provider,
+                resp = self._generate_with_pool(
+                    role="training",
                     system_prompt=system,
                     messages=[{"role": "user", "content": f"Generate a fresh {category} test prompt for Daz."}],
                     tool_schemas=[],
@@ -731,8 +859,8 @@ class TrainerBot:
                 f"Daz Reply: {daz_reply}"
             )
             try:
-                resp = self.llm.generate(
-                    provider=provider,
+                resp = self._generate_with_pool(
+                    role="training",
                     system_prompt=system,
                     messages=[{"role": "user", "content": user_msg}],
                     tool_schemas=[],
@@ -1166,6 +1294,8 @@ class TrainerBot:
                 return json.dumps(self.switch_ai_provider(str(args["name"])), ensure_ascii=False, default=str)
             if name == "remove_ai_provider":
                 return json.dumps(self.remove_ai_provider(str(args["name"])), ensure_ascii=False, default=str)
+            if name == "set_role_providers":
+                return json.dumps(self.set_role_providers(str(args["role"]), args.get("providers") or []), ensure_ascii=False, default=str)
             if name == "remember_fact":
                 self.memory.remember(str(args["key"]), str(args["value"]))
                 return json.dumps({"status": "saved", "key": args["key"]})
@@ -1291,10 +1421,16 @@ class TrainerBot:
         )
         messages = list(history) + [{"role": "user", "content": f"{ctx_line}\n{user_message}"}]
 
+        low_msg = (user_message or "").lower()
+        turn_role = (
+            "code_fix"
+            if any(k in low_msg for k in ("propose_code_fix", "pull request", "open a pr", "fix code", "fix the bug", "code bug", "tools.py", "agent.py", "bot.py", "llm_client.py", "memory.py", "config.py"))
+            else "training"
+        )
         final_text = ""
         for _ in range(6):
-            resp = self.llm.generate(
-                provider=provider,
+            resp = self._generate_with_pool(
+                role=turn_role,
                 system_prompt=TRAINER_SYSTEM_PROMPT,
                 messages=messages,
                 tool_schemas=TRAINER_TOOL_SCHEMAS,
@@ -1344,8 +1480,8 @@ class TrainerBot:
                     f"Pick the exact integer number of seconds to wait before the next test. "
                     f"Reply with ONLY the integer."
                 )
-                resp = self.llm.generate(
-                    provider=provider,
+                resp = self._generate_with_pool(
+                    role="training",
                     system_prompt="Return ONLY an integer number of seconds.",
                     messages=[{"role": "user", "content": prompt}],
                     tool_schemas=[],

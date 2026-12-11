@@ -70,7 +70,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "Hey! I'm DaZ (Trainer) — Daz's autonomous QA coach.\n"
-        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /files, /read, /providers, /addapi."
+        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /files, /read, /providers, /addapi, /setpool."
     )
 
 
@@ -106,6 +106,25 @@ async def cmd_addapi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     api_key = args[1] if len(args) > 1 else ""
     model = args[2] if len(args) > 2 else ""
     res = await asyncio.to_thread(trainer.add_ai_provider, base_url=base_url, api_key=api_key, model=model, activate=True)
+    await update.message.reply_text(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+async def cmd_setpool(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /setpool <training|code_fix> <provider1,provider2,...|clear>\n"
+            "Example: /setpool code_fix jarvisclaw,openai\n"
+            "Example: /setpool training grexlabs,inherit"
+        )
+        return
+    role = args[0]
+    providers_arg = " ".join(args[1:])
+    res = await asyncio.to_thread(trainer.set_role_providers, role, providers_arg)
     await update.message.reply_text(json.dumps(res, indent=2, ensure_ascii=False))
 
 
@@ -261,6 +280,7 @@ def main() -> None:
     app.add_handler(CommandHandler("read", cmd_read))
     app.add_handler(CommandHandler("providers", cmd_providers))
     app.add_handler(CommandHandler("addapi", cmd_addapi))
+    app.add_handler(CommandHandler("setpool", cmd_setpool))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_trainer_message)
     )

@@ -70,7 +70,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "Hey! I'm DaZ (Trainer) — Daz's autonomous QA coach.\n"
-        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /providers, /addapi."
+        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /files, /read, /providers, /addapi."
     )
 
 
@@ -107,6 +107,36 @@ async def cmd_addapi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     model = args[2] if len(args) > 2 else ""
     res = await asyncio.to_thread(trainer.add_ai_provider, base_url=base_url, api_key=api_key, model=model, activate=True)
     await update.message.reply_text(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    prefix = " ".join(context.args or []).strip()
+    out = await asyncio.to_thread(trainer.format_daz_files, prefix)
+    await update.message.reply_text(out[:4000])
+
+
+async def cmd_read(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text("Usage: /read <file_path> [start-end]")
+        return
+    file_path = args[0]
+    start_line, end_line = 1, 100
+    if len(args) > 1:
+        rng = args[1].replace(":", "-").split("-")
+        if rng[0].isdigit():
+            start_line = int(rng[0])
+            end_line = int(rng[1]) if len(rng) > 1 and rng[1].isdigit() else start_line + 99
+    trainer: TrainerBot = context.bot_data["trainer"]
+    out = await asyncio.to_thread(trainer.format_daz_file, file_path, start_line, end_line)
+    await update.message.reply_text(out[:4000])
 
 
 async def cmd_train(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -227,6 +257,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("train", cmd_train))
+    app.add_handler(CommandHandler("files", cmd_files))
+    app.add_handler(CommandHandler("read", cmd_read))
     app.add_handler(CommandHandler("providers", cmd_providers))
     app.add_handler(CommandHandler("addapi", cmd_addapi))
     app.add_handler(

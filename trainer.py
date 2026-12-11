@@ -1205,9 +1205,46 @@ class TrainerBot:
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
+    def format_daz_files(self, prefix: str = "") -> str:
+        res = self._list_daz_files(prefix=prefix)
+        if res.get("error"):
+            return f"GitHub error: {res['error']}"
+        files = res.get("files") or []
+        if not files:
+            return f"No files found in {res.get('repo')}."
+        lines = [f"Files in {res['repo']} ({res['count']}):"]
+        for f in files[:60]:
+            lines.append(f"- {f['path']} ({f['size']} bytes)")
+        return "\n".join(lines)
+
+    def format_daz_file(self, file_path: str, start_line: int = 1, end_line: int | None = None) -> str:
+        res = self._read_daz_file(file_path=file_path, start_line=start_line, end_line=end_line)
+        if res.get("error"):
+            return f"GitHub error: {res['error']}"
+        header = f"{res['repo']}/{res['file_path']} (lines {res['showing']} of {res['total_lines']}):"
+        body = res.get("content", "")
+        out = f"{header}\n{body}"
+        return out[:3900]
+
     def _apply_deterministic_control(self, chat_id: int, user_message: str) -> str | None:
-        """Guarantee stop/pause/start commands always take effect immediately even if a free LLM skips tool calls."""
+        """Guarantee stop/pause/start and repo-inspection commands always work even if a free LLM skips tool calls."""
         low = (user_message or "").strip().lower()
+        if (
+            "list_daz_files" in low
+            or (
+                re.search(r"\b(list|show|get)\b", low)
+                and any(k in low for k in ("repo file", "repo files", "daz files", "daz's files", "daz's repo", "amongusdoes/daz"))
+            )
+        ):
+            return self.format_daz_files()
+
+        m_read = re.search(r"(?:read_daz_file|read\s+(?:daz\s+)?file)\s+([\w./-]+)(?:\s+(\d+)(?:[-:\s]+(\d+))?)?", user_message or "", re.IGNORECASE)
+        if m_read:
+            fpath = m_read.group(1)
+            s_line = int(m_read.group(2) or 1)
+            e_line = int(m_read.group(3)) if m_read.group(3) else s_line + 80
+            return self.format_daz_file(fpath, s_line, e_line)
+
         stop_hit = (
             re.search(r"\b(stop|pause|halt|disable|band|ruko|rok)\b", low)
             and not re.search(r"\b(don't|dont|do not|mat)\s+(stop|pause)\b", low)

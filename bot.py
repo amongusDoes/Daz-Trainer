@@ -1,0 +1,246 @@
+import asyncio
+import json
+import logging
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from telegram import Update
+from telegram.constants import ChatAction, ChatType
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from config import Config
+from memory import MemoryStore
+from trainer import TrainerBot
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("DazTrainer")
+
+BOT_VERSION = "v1.0 (Standalone Trainer)"
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, obj: dict) -> None:
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self) -> None:
+        self._send_json(200, {"status": "ok", "bot": "DaZ (Trainer)", "version": BOT_VERSION})
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+
+def _start_health_server(port: int) -> None:
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        logger.info("Health server listening on port %d", port)
+    except Exception as exc:
+        logger.warning("Could not start health server on port %d: %s", port, exc)
+
+
+def _is_owner(user_id: int | None, config: Config) -> bool:
+    if not config.owner_ids:
+        return True
+    return bool(user_id and user_id in config.owner_ids)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    await update.message.reply_text(
+        "Hey! I'm DaZ (Trainer) — Daz's autonomous QA coach.\n"
+        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /providers, /addapi."
+    )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    await update.message.reply_text(
+        "Trainer Status:\n" + json.dumps(trainer.get_status(), indent=2, ensure_ascii=False, default=str)
+    )
+
+
+async def cmd_providers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    await update.message.reply_text(
+        "Trainer AI Providers:\n" + json.dumps(trainer.list_ai_providers(), indent=2, ensure_ascii=False)
+    )
+
+
+async def cmd_addapi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    args = context.args or []
+    if not args:
+        await update.message.reply_text("Usage: /addapi <base_url> [api_key] [model]")
+        return
+    base_url = args[0]
+    api_key = args[1] if len(args) > 1 else ""
+    model = args[2] if len(args) > 2 else ""
+    res = await asyncio.to_thread(trainer.add_ai_provider, base_url=base_url, api_key=api_key, model=model, activate=True)
+    await update.message.reply_text(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+async def cmd_train(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    trainer: TrainerBot = context.bot_data["trainer"]
+    arg = " ".join(context.args or []).strip().lower()
+    chat_id = update.effective_chat.id
+
+    if not arg or arg == "status":
+        await update.message.reply_text(
+            json.dumps(trainer.get_status(), indent=2, ensure_ascii=False, default=str)
+        )
+        return
+    if arg == "here":
+        trainer.set_training_chat(chat_id)
+        trainer.set_enabled(True)
+        await update.message.reply_text(f"✅ Training chat set to {chat_id} and autonomous trainer enabled.")
+        return
+    if arg in {"on", "start", "resume"}:
+        if not trainer.get_training_chat_id():
+            trainer.set_training_chat(chat_id)
+        trainer.set_enabled(True)
+        await update.message.reply_text("✅ Autonomous trainer enabled.")
+        return
+    if arg in {"off", "stop", "pause"}:
+        trainer.set_enabled(False)
+        await update.message.reply_text("⏸️ Autonomous trainer paused.")
+        return
+    if arg.isdigit():
+        val = trainer.set_target_interval(int(arg))
+        await update.message.reply_text(f"⏱️ Target training interval set to ~{val}s.")
+        return
+    if arg == "now":
+        await update.message.reply_text("🧪 Running a training episode now...")
+        res = await asyncio.to_thread(trainer.run_episode_sync, None, chat_id)
+        if res.get("status") != "ok":
+            await update.message.reply_text(f"Result: {json.dumps(res, ensure_ascii=False)}")
+        return
+    await update.message.reply_text("Usage: /train [status|here|on|off|now|<seconds>]")
+
+
+async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or user.is_bot:
+        return
+    config: Config = context.bot_data["config"]
+    if not _is_owner(user.id, config):
+        return
+
+    text = (msg.text or msg.caption or "").strip()
+    if not text:
+        return
+
+    is_private = chat.type == ChatType.PRIVATE
+    replied_to_me = bool(
+        msg.reply_to_message
+        and msg.reply_to_message.from_user
+        and msg.reply_to_message.from_user.id == context.bot.id
+    )
+    bot_username = (context.bot.username or "").lower()
+    mentioned = bool(bot_username and f"@{bot_username}" in text.lower())
+    called_trainer = "trainer" in text.lower()
+
+    if not (is_private or replied_to_me or mentioned or called_trainer):
+        return
+
+    trainer: TrainerBot = context.bot_data["trainer"]
+    await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
+    chat_ctx = {
+        "chat_id": chat.id,
+        "chat_type": chat.type,
+        "sender_id": user.id,
+        "sender_name": user.full_name or user.username or "Owner",
+    }
+    resp = await asyncio.to_thread(trainer.handle_trainer_turn, chat.id, text, str(chat.type), chat_ctx)
+    if resp.text:
+        await msg.reply_text(resp.text[:4000])
+
+
+async def _post_init(application: Application) -> None:
+    await application.bot.delete_webhook(drop_pending_updates=True)
+    trainer: TrainerBot = application.bot_data["trainer"]
+    asyncio.create_task(trainer.worker_loop())
+    logger.info("Cleared webhook and started TrainerBot worker loop.")
+
+
+def main() -> None:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
+    port_raw = os.getenv("PORT", "").strip() or os.getenv("SERVER_PORT", "").strip()
+    if port_raw.isdigit():
+        _start_health_server(int(port_raw))
+
+    config = Config()
+    config.validate()
+    memory = MemoryStore(config.db_path, database_url=config.database_url)
+    trainer = TrainerBot(config, memory)
+
+    app = (
+        Application.builder()
+        .token(config.trainer_bot_token)
+        .concurrent_updates(True)
+        .post_init(_post_init)
+        .build()
+    )
+    app.bot_data["config"] = config
+    app.bot_data["memory"] = memory
+    app.bot_data["trainer"] = trainer
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("train", cmd_train))
+    app.add_handler(CommandHandler("providers", cmd_providers))
+    app.add_handler(CommandHandler("addapi", cmd_addapi))
+    app.add_handler(
+        MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_trainer_message)
+    )
+
+    logger.info("DaZ (Trainer) %s starting polling...", BOT_VERSION)
+    app.run_polling(
+        poll_interval=0.0,
+        timeout=10,
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -160,6 +161,29 @@ TRAINER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {"key": {"type": "string"}},
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Search the web (DuckDuckGo) to verify real-world facts before testing or grading Daz.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"},
+                "max_results": {"type": "integer", "description": "Max results (default 4)"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "run_python",
+        "description": "Execute a short Python snippet to compute exact math/logic ground-truth answers.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Python code to execute (print the result)"},
+            },
+            "required": ["code"],
         },
     },
 ]
@@ -442,6 +466,67 @@ class TrainerBot:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def _web_search(self, query: str, max_results: int = 4) -> dict[str, Any]:
+        """Lightweight DuckDuckGo search so Trainer can verify real-world facts."""
+        try:
+            url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+                timeout=12,
+            )
+            html = resp.text or ""
+            titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', html, flags=re.S)
+            snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>|class="result__snippet"[^>]*>(.*?)</div>', html, flags=re.S)
+            results = []
+            for idx, raw_t in enumerate(titles[:max_results]):
+                t = re.sub(r"<[^>]+>", "", raw_t).strip()
+                raw_s = ""
+                if idx < len(snippets):
+                    raw_s = snippets[idx][0] or snippets[idx][1] or ""
+                s = re.sub(r"<[^>]+>", "", raw_s).strip()
+                if t or s:
+                    results.append({"title": t, "snippet": s})
+            return {"ok": True, "query": query, "results": results}
+        except Exception as exc:
+            return {"ok": False, "query": query, "error": str(exc), "results": []}
+
+    def _run_python(self, code: str) -> dict[str, Any]:
+        """Run a short Python snippet locally to compute exact ground truth."""
+        try:
+            proc = subprocess.run(
+                ["python3", "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            return {
+                "ok": proc.returncode == 0,
+                "stdout": (proc.stdout or "").strip()[:1000],
+                "stderr": (proc.stderr or "").strip()[:500],
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _prefetch_group_truth(self, chat_id: int) -> dict[str, Any]:
+        """Fetch live Telegram group metadata via Trainer bot token so questions & grading are grounded."""
+        token = self.get_trainer_token()
+        if not token or not chat_id:
+            return {}
+        truth: dict[str, Any] = {"chat_id": chat_id}
+        chat_res = self._tg_call(token, "getChat", {"chat_id": chat_id})
+        if chat_res.get("ok") and isinstance(chat_res.get("result"), dict):
+            c = chat_res["result"]
+            truth["title"] = c.get("title") or ""
+            truth["type"] = c.get("type") or ""
+            truth["username"] = c.get("username") or ""
+            truth["description"] = c.get("description") or ""
+            truth["has_photo"] = bool(c.get("photo"))
+        cnt_res = self._tg_call(token, "getChatMemberCount", {"chat_id": chat_id})
+        if cnt_res.get("ok"):
+            truth["member_count"] = cnt_res.get("result")
+        return truth
+
     def _pick_category(self) -> str:
         stats = self.memory.get_training_stats().get("by_category", {})
         weights: list[float] = []
@@ -523,13 +608,31 @@ class TrainerBot:
             logger.warning("TTS generation failed: %s", exc)
         return None, spoken_text, expected
 
-    def _generate_text_challenge(self, category: str) -> tuple[str, str]:
+    def _generate_text_challenge(self, category: str, chat_id: int | None = None) -> tuple[str, str]:
         provider = self._get_trainer_provider()
+        group_truth = self._prefetch_group_truth(chat_id) if (chat_id and category in {"group_admin", "hinglish_chat"}) else {}
+
         if provider:
+            extra_hint = ""
+            if category == "group_admin" and group_truth:
+                extra_hint = (
+                    f"\nLIVE VERIFIED GROUP DATA: {json.dumps(group_truth, ensure_ascii=False)}. "
+                    "ONLY ask about facts present in this live data (like title, member_count, description, has_photo, type). "
+                    "Put the exact verified answer in `expected`."
+                )
+            elif category == "python_code":
+                extra_hint = (
+                    "\nInclude a `python_code` field in your JSON with a short Python snippet that prints the exact answer so we can verify it before asking Daz."
+                )
+            elif category == "web_search":
+                extra_hint = (
+                    "\nInclude a `search_query` field in your JSON so we can fetch live web results to verify the answer."
+                )
+
             system = (
                 "You are DaZ (Agent One), a human-like QA trainer testing a Telegram AI bot named Daz.\n"
                 "Generate ONE realistic, casual, natural message (1-2 sentences) for Daz in category: "
-                f"'{category}'. Mix casual Hinglish or English naturally like a real person in a group chat. "
+                f"'{category}'. Mix casual Hinglish or English naturally like a real person in a group chat.{extra_hint}\n"
                 "Output ONLY JSON: {\"prompt\": \"...\", \"expected\": \"...\"}"
             )
             try:
@@ -544,6 +647,17 @@ class TrainerBot:
                     data = json.loads(m.group(0))
                     p = str(data.get("prompt") or "").strip()
                     exp = str(data.get("expected") or "").strip()
+                    if category == "python_code" and data.get("python_code"):
+                        py_res = self._run_python(str(data["python_code"]))
+                        if py_res.get("ok") and py_res.get("stdout"):
+                            exp = f"Verified Python output: {py_res['stdout']} (expected: {exp})"
+                    elif category == "web_search" and data.get("search_query"):
+                        ws_res = self._web_search(str(data["search_query"]), max_results=3)
+                        if ws_res.get("results"):
+                            snippets = "; ".join(f"{r['title']}: {r['snippet']}" for r in ws_res["results"][:3])
+                            exp = f"Verified web facts: {snippets[:500]}"
+                    elif category == "group_admin" and group_truth:
+                        exp = f"{exp} | Live verified group data: {json.dumps(group_truth, ensure_ascii=False)}"
                     if p:
                         if "daz" not in p.lower():
                             p = f"Daz, {p}"
@@ -552,6 +666,8 @@ class TrainerBot:
                 logger.warning("LLM challenge generation fallback for %s: %s", category, exc)
 
         p = random.choice(_FALLBACK_PROMPTS.get(category, _FALLBACK_PROMPTS["hinglish_chat"]))
+        if group_truth and category in {"group_admin", "hinglish_chat"}:
+            return p, f"Live verified group data: {json.dumps(group_truth, ensure_ascii=False)}"
         return p, "Accurate, concise, natural reply."
 
     def _evaluate_response(self, category: str, prompt: str, expected: str, daz_reply: str) -> dict[str, Any]:
@@ -559,7 +675,7 @@ class TrainerBot:
         if provider:
             system = (
                 "You are DaZ (Agent One), grading Daz after a test in a group chat.\n"
-                "Grade strictly on accuracy, natural human-like tone (no robotic tool narration), and conciseness (1-3 sentences).\n"
+                "CRITICAL: You do NOT see Daz's internal tool calls—only Daz's final reply. Judge ONLY by whether Daz's reply is factually accurate against Expected Behavior and sounds natural & concise (1-3 sentences). NEVER claim Daz 'forgot to call a tool' if Daz's reply already has the correct answer!\n"
                 "Write `feedback` as a natural 1-line human comment (like a friend/coach replying in chat, e.g. 'Clean answer, 9/10!' or '6/10 — you narrated tool names, keep it natural next time.').\n"
                 "Output ONLY JSON: "
                 "{\"score\": 1-10, \"passed\": true/false, \"feedback\": \"natural 1-line reply\", "
@@ -604,8 +720,11 @@ class TrainerBot:
         category: str | None = None,
         chat_id_override: int | None = None,
         custom_prompt: str | None = None,
+        autonomous: bool = False,
     ) -> dict[str, Any]:
         """Run one full training challenge -> Daz HTTP bridge execution -> evaluation -> learning save."""
+        if autonomous and not self.is_enabled():
+            return {"status": "paused", "message": "Autonomous training is paused."}
         if self._busy:
             return {"status": "busy", "message": "A training episode is already running."}
         self._busy = True
@@ -661,19 +780,22 @@ class TrainerBot:
                     daz_prompt = prompt
                 else:
                     cat = "hinglish_chat"
-                    prompt, expected = self._generate_text_challenge(cat)
+                    prompt, expected = self._generate_text_challenge(cat, chat_id=chat_id)
                     if trainer_token:
                         res = self._tg_call(trainer_token, "sendMessage", data={"chat_id": chat_id, "text": prompt})
                         if res.get("ok"):
                             trainer_msg_id = res["result"]["message_id"]
                     daz_prompt = prompt
             else:
-                prompt, expected = self._generate_text_challenge(cat)
+                prompt, expected = self._generate_text_challenge(cat, chat_id=chat_id)
                 if trainer_token:
                     res = self._tg_call(trainer_token, "sendMessage", data={"chat_id": chat_id, "text": prompt})
                     if res.get("ok"):
                         trainer_msg_id = res["result"]["message_id"]
                 daz_prompt = prompt
+
+            if autonomous and not self.is_enabled():
+                return {"status": "paused", "message": "Autonomous training paused before asking Daz."}
 
             bridge_res = self._ask_daz_via_bridge(
                 chat_id=chat_id,
@@ -712,6 +834,10 @@ class TrainerBot:
 
             badge = "✅" if ev["passed"] else "⚠️"
             eval_line = f"{badge} {ev['score']}/10 — {ev['feedback']}"
+            if autonomous and not self.is_enabled():
+                self._last_run_at = time.time()
+                self._last_summary = "Paused mid-episode."
+                return {"status": "paused", "message": "Autonomous training paused before posting evaluation."}
             if trainer_token:
                 eval_data: dict[str, Any] = {"chat_id": chat_id, "text": eval_line}
                 if daz_msg_id:
@@ -795,12 +921,45 @@ class TrainerBot:
                 return json.dumps({"status": "saved", "key": args["key"]})
             if name == "recall_facts":
                 return json.dumps(self.memory.recall(args.get("key")), ensure_ascii=False, default=str)
+            if name == "web_search":
+                return json.dumps(self._web_search(str(args["query"]), int(args.get("max_results") or 4)), ensure_ascii=False, default=str)
+            if name == "run_python":
+                return json.dumps(self._run_python(str(args["code"])), ensure_ascii=False, default=str)
             return json.dumps({"error": f"Unknown tool: {name}"})
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
+    def _apply_deterministic_control(self, chat_id: int, user_message: str) -> str | None:
+        """Guarantee stop/pause/start commands always take effect immediately even if a free LLM skips tool calls."""
+        low = (user_message or "").strip().lower()
+        stop_hit = (
+            re.search(r"\b(stop|pause|halt|disable|band|ruko|rok)\b", low)
+            and not re.search(r"\b(don't|dont|do not|mat)\s+(stop|pause)\b", low)
+            and any(k in low for k in ("train", "training", "now", "yourself", "it", "session"))
+        ) or low in {"stop", "pause", "trainer stop", "stop now", "stop training", "pause training"}
+        if stop_hit:
+            self.set_enabled(False)
+            self._wake_requested = True
+            return "Paused autonomous training."
+
+        start_hit = (
+            re.search(r"\b(start|resume|enable|begin|chalu)\b", low)
+            and not re.search(r"\b(stop|pause|don't|dont|do not)\b", low)
+            and any(k in low for k in ("train", "training"))
+        )
+        if start_hit:
+            if not self.get_training_chat_id():
+                self.set_training_chat(chat_id)
+            self.set_enabled(True)
+            return None
+        return None
+
     def handle_trainer_turn(self, chat_id: int, user_message: str, chat_type: str, chat_ctx: dict[str, Any]) -> TrainerResponse:
         """Interactive agentic turn for DaZ (Trainer) when the owner talks to or commands the Trainer bot."""
+        det_reply = self._apply_deterministic_control(chat_id, user_message)
+        if det_reply is not None:
+            return TrainerResponse(text=det_reply, attachments=[])
+
         provider = self._get_trainer_provider()
         if not provider:
             return TrainerResponse(text="No AI API is connected yet — use /addapi <url> to connect one!")
@@ -913,7 +1072,7 @@ class TrainerBot:
                     continue
 
                 if self.is_enabled() and self.get_training_chat_id():
-                    ep_res = await asyncio.to_thread(self.run_episode_sync)
+                    ep_res = await asyncio.to_thread(self.run_episode_sync, None, None, None, True)
                     logger.info("Trainer episode finished: %s", ep_res.get("status"))
             except Exception as exc:
                 logger.warning("TrainerBot loop error: %s", exc)

@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from config import Config
 from llm_client import UnifiedLLMClient, probe_endpoint
@@ -252,7 +252,7 @@ TRAINER_SYSTEM_PROMPT = (
     "1. Train and test Daz naturally in the group, grade Daz's replies, and teach Daz behavioral rules via `teach_daz`.\n"
     "1b. If Daz fails due to an actual code bug or missing tool capability (not just behavior), inspect Daz's repo with `list_daz_files` / `read_daz_file` and submit a sandbox-tested Pull Request via `propose_code_fix`.\n"
     "2. Obey your owner's natural-language commands (e.g., 'test Daz on X', 'do random ones', 'train every 10s', 'pause', 'teach Daz ...', 'which provider are you using?', 'add/switch provider <url>') by ACTUALLY calling the matching tool first.\n"
-    "3. CRITICAL: Never claim you added/switched a provider, started/paused training, opened a PR, or ran a test unless you actually called the tool and saw its result in this turn.\n"
+    "3. CRITICAL: Never claim you added/switched a provider, started/paused training, or ran a test unless you actually called the tool and saw its result in this turn.\n"
     "4. Talk naturally like a real smart friend (English or Hinglish), 1-3 short sentences max. Never dump raw JSON or narrate tool names."
 )
 
@@ -461,6 +461,7 @@ class TrainerBot:
         if last_resp is not None:
             return last_resp
         raise last_exc or RuntimeError(f"All providers in '{role}' pool failed.")
+
 
     def add_ai_provider(
         self,
@@ -743,8 +744,12 @@ class TrainerBot:
             img = Image.new("RGB", (640, 320), (20, 24, 34))
             draw = ImageDraw.Draw(img)
             draw.rectangle([20, 20, 620, 300], outline=(80, 200, 255), width=4)
-            draw.text((80, 100), word, fill=(255, 255, 255))
-            draw.text((80, 175), f"CODE: {code}", fill=(100, 255, 160))
+            try:
+                font = ImageFont.load_default(size=32)
+            except TypeError:
+                font = ImageFont.load_default()
+            draw.text((60, 85), word, fill=(255, 255, 255), font=font)
+            draw.text((60, 175), f"CODE: {code}", fill=(100, 255, 160), font=font)
             img.save(out_path, "JPEG", quality=92)
             prompt = "Daz, is photo me jo text aur code likha hai wo read karke batao."
             expected = f"Text shows '{word}' and 'CODE: {code}'."
@@ -1193,7 +1198,7 @@ class TrainerBot:
             timeout=15,
         )
         if br_r.status_code not in (200, 201):
-            return {"sandbox_passed": True, "pr_created": False, "error": f"Could not create branch: {br_r.text[:300]}"}
+            return {"sandbox_passed": True, "pr_created": False, "error": f"Failed to create branch: {br_r.text[:300]}"}
 
         put_payload: dict[str, Any] = {
             "message": f"Trainer fix: {title[:72]}",
@@ -1385,16 +1390,50 @@ class TrainerBot:
             self._wake_requested = True
             return "Paused autonomous training."
 
+        interval_sec: int | None = None
+        human_interval = ""
+        m_int = re.search(
+            r"\bevery\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b",
+            low,
+        )
+        if m_int:
+            num = int(m_int.group(1))
+            unit = m_int.group(2)
+            if unit.startswith("h"):
+                interval_sec = num * 3600
+                human_interval = f"{num}h"
+            elif unit.startswith("m"):
+                interval_sec = num * 60
+                human_interval = f"{num}m"
+            else:
+                interval_sec = num
+                human_interval = f"{num}s"
+
         start_hit = (
             re.search(r"\b(start|resume|enable|begin|chalu)\b", low)
             and not re.search(r"\b(stop|pause|don't|dont|do not)\b", low)
             and any(k in low for k in ("train", "training"))
         )
+
+        if interval_sec is not None and (start_hit or any(k in low for k in ("train", "training", "interval", "cadence"))):
+            applied = self.set_target_interval(interval_sec)
+            if start_hit:
+                if not self.get_training_chat_id():
+                    self.set_training_chat(chat_id)
+                self.set_enabled(True)
+                return f"Started autonomous training (every {human_interval}, {applied}s)."
+            # If already running, reschedule next run to the new interval instead of firing in 1s
+            if self.is_enabled():
+                self._wake_requested = False
+                self._next_run_at = time.time() + applied
+            return f"Updated training interval to every {human_interval} ({applied}s)."
+
         if start_hit:
             if not self.get_training_chat_id():
                 self.set_training_chat(chat_id)
             self.set_enabled(True)
-            return None
+            cur = self.get_target_interval()
+            return f"Started autonomous training (every {cur}s)."
         return None
 
     def handle_trainer_turn(self, chat_id: int, user_message: str, chat_type: str, chat_ctx: dict[str, Any]) -> TrainerResponse:
@@ -1467,8 +1506,9 @@ class TrainerBot:
     def _decide_next_delay(self) -> int:
         """Pick the next wait time centered around target_interval_sec (default ~15s)."""
         target = self.get_target_interval()
-        min_d = max(8, target - 3)
-        max_d = max(min_d + 4, min(90, target + 8))
+        jitter = max(3, min(60, target // 10))
+        min_d = max(8, target - jitter)
+        max_d = max(min_d + 4, target + jitter)
 
         provider = self._get_trainer_provider()
         if provider and self._last_eval and target > 20:
@@ -1486,7 +1526,7 @@ class TrainerBot:
                     messages=[{"role": "user", "content": prompt}],
                     tool_schemas=[],
                 )
-                m = re.search(r"\b(\d{1,3})\b", resp.text or "")
+                m = re.search(r"\b(\d{1,5})\b", resp.text or "")
                 if m:
                     chosen = int(m.group(1))
                     return max(min_d, min(max_d, chosen))

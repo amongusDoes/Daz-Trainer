@@ -48,6 +48,12 @@ class Config:
     daz_secret: str = field(
         default_factory=lambda: os.getenv("DAZ_SECRET", "").strip()
     )
+    github_token: str = field(
+        default_factory=lambda: os.getenv("GITHUB_TOKEN", "").strip()
+    )
+    daz_repo: str = field(
+        default_factory=lambda: os.getenv("DAZ_REPO", "amongusDoes/Daz").strip()
+    )
     owner_ids: set[int] = field(
         default_factory=lambda: _parse_int_set(os.getenv("OWNER_IDS", ""))
     )

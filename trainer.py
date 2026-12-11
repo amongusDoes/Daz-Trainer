@@ -5,6 +5,8 @@ import logging
 import random
 import re
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -186,14 +188,55 @@ TRAINER_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["code"],
         },
     },
+    {
+        "name": "list_daz_files",
+        "description": "List Python and config files in Daz's GitHub repository so you can locate where a bug or missing feature lives.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prefix": {"type": "string", "description": "Optional path prefix filter (e.g. 'tools' or '')"},
+            },
+        },
+    },
+    {
+        "name": "read_daz_file",
+        "description": "Read a source file from Daz's GitHub repository (with line numbers) to inspect how Daz works before proposing a code fix.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Repo file path, e.g. 'tools.py', 'agent.py', 'bot.py'"},
+                "start_line": {"type": "integer", "description": "Optional 1-indexed start line (default 1)"},
+                "end_line": {"type": "integer", "description": "Optional 1-indexed end line (default start_line + 199)"},
+            },
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "propose_code_fix",
+        "description": "Test a code fix for Daz in an isolated /tmp sandbox (py_compile + optional test_code) and open a GitHub Pull Request on a new branch (never pushes directly to main).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Target file in Daz repo, e.g. 'tools.py'"},
+                "title": {"type": "string", "description": "Short Pull Request title"},
+                "description": {"type": "string", "description": "Clear explanation of the bug and fix"},
+                "search_text": {"type": "string", "description": "Exact existing code snippet in file_path to replace (preferred over new_content)"},
+                "replace_text": {"type": "string", "description": "Replacement code snippet"},
+                "new_content": {"type": "string", "description": "Full file content (only if creating a new file or full rewrite)"},
+                "test_code": {"type": "string", "description": "Optional short Python test snippet executed inside the sandbox directory"},
+            },
+            "required": ["file_path", "title", "description"],
+        },
+    },
 ]
 
 TRAINER_SYSTEM_PROMPT = (
     "You are DaZ (Agent One), an intelligent, chill, human-like AI Trainer and QA Coach working for your owner.\n"
     "Your job:\n"
-    "1. Train and test Daz naturally in the group, grade Daz's replies, and teach Daz new rules via `teach_daz`.\n"
+    "1. Train and test Daz naturally in the group, grade Daz's replies, and teach Daz behavioral rules via `teach_daz`.\n"
+    "1b. If Daz fails due to an actual code bug or missing tool capability (not just behavior), inspect Daz's repo with `list_daz_files` / `read_daz_file` and submit a sandbox-tested Pull Request via `propose_code_fix`.\n"
     "2. Obey your owner's natural-language commands (e.g., 'test Daz on X', 'do random ones', 'train every 10s', 'pause', 'teach Daz ...', 'which provider are you using?', 'add/switch provider <url>') by ACTUALLY calling the matching tool first.\n"
-    "3. CRITICAL: Never claim you added/switched a provider, started/paused training, or ran a test unless you actually called the tool and saw its result in this turn.\n"
+    "3. CRITICAL: Never claim you added/switched a provider, started/paused training, opened a PR, or ran a test unless you actually called the tool and saw its result in this turn.\n"
     "4. Talk naturally like a real smart friend (English or Hinglish), 1-3 short sentences max. Never dump raw JSON or narrate tool names."
 )
 
@@ -622,11 +665,11 @@ class TrainerBot:
                 )
             elif category == "python_code":
                 extra_hint = (
-                    "\nInclude a `python_code` field in your JSON with a short Python snippet that prints the exact answer so we can verify it before asking Daz."
+                    "\nInclude a `" + "python_code" + "` field in your JSON with a short Python snippet that prints the exact answer so we can verify it before asking Daz."
                 )
             elif category == "web_search":
                 extra_hint = (
-                    "\nInclude a `search_query` field in your JSON so we can fetch live web results to verify the answer."
+                    "\nInclude a `" + "search_query" + "` field in your JSON so we can fetch live web results to verify the answer."
                 )
 
             system = (
@@ -859,6 +902,213 @@ class TrainerBot:
         finally:
             self._busy = False
 
+    def _gh_headers(self, require_token: bool = False) -> dict[str, str]:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        tok = (self.config.github_token or "").strip()
+        if not tok:
+            saved = self.memory.recall("_trainer_github_token").get("value")
+            tok = str(saved).strip() if saved else ""
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        elif require_token:
+            raise ValueError("GITHUB_TOKEN is not set. Add GITHUB_TOKEN in Trainer's environment variables to open GitHub PRs.")
+        return headers
+
+    def _list_daz_files(self, prefix: str = "") -> dict[str, Any]:
+        repo = self.config.daz_repo or "amongusDoes/Daz"
+        url = f"https://api.github.com/repos/{repo}/git/trees/main?recursive=1"
+        r = requests.get(url, headers=self._gh_headers(), timeout=15)
+        if r.status_code != 200:
+            return {"error": f"GitHub API {r.status_code}: {r.text[:300]}"}
+        tree = r.json().get("tree", [])
+        pref = (prefix or "").strip().lstrip("/")
+        files = [
+            {"path": item["path"], "size": item.get("size", 0)}
+            for item in tree
+            if item.get("type") == "blob" and (not pref or item["path"].startswith(pref))
+        ]
+        return {"repo": repo, "count": len(files), "files": files[:80]}
+
+    def _read_daz_file(self, file_path: str, start_line: int = 1, end_line: int | None = None) -> dict[str, Any]:
+        repo = self.config.daz_repo or "amongusDoes/Daz"
+        clean_path = (file_path or "").strip().lstrip("/")
+        url = f"https://api.github.com/repos/{repo}/contents/{clean_path}?ref=main"
+        r = requests.get(url, headers=self._gh_headers(), timeout=15)
+        if r.status_code != 200:
+            return {"error": f"GitHub API {r.status_code}: {r.text[:300]}"}
+        data = r.json()
+        raw_b64 = data.get("content", "")
+        content = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+        lines = content.splitlines()
+        s = max(1, int(start_line or 1))
+        e = min(len(lines), int(end_line) if end_line else s + 199)
+        numbered = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
+        return {
+            "repo": repo,
+            "file_path": clean_path,
+            "sha": data.get("sha"),
+            "total_lines": len(lines),
+            "showing": f"{s}-{e}",
+            "content": "\n".join(numbered),
+        }
+
+    def _propose_code_fix(
+        self,
+        file_path: str,
+        title: str,
+        description: str,
+        search_text: str = "",
+        replace_text: str = "",
+        new_content: str = "",
+        test_code: str = "",
+    ) -> dict[str, Any]:
+        repo = self.config.daz_repo or "amongusDoes/Daz"
+        clean_path = (file_path or "").strip().lstrip("/")
+        if not clean_path:
+            return {"error": "file_path is required."}
+
+        # 1. Fetch current file from GitHub main (if it exists)
+        existing_sha: str | None = None
+        existing_text = ""
+        url = f"https://api.github.com/repos/{repo}/contents/{clean_path}?ref=main"
+        r = requests.get(url, headers=self._gh_headers(), timeout=15)
+        if r.status_code == 200:
+            data = r.json()
+            existing_sha = data.get("sha")
+            existing_text = base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
+        elif r.status_code != 404:
+            return {"error": f"Failed to fetch {clean_path}: GitHub {r.status_code}: {r.text[:300]}"}
+
+        # 2. Compute patched content
+        if search_text:
+            if not existing_text:
+                return {"error": f"{clean_path} does not exist on main; cannot apply search_text."}
+            count = existing_text.count(search_text)
+            if count == 0:
+                return {"error": "search_text not found in file. Read the file first and copy exact lines."}
+            if count > 1:
+                return {"error": f"search_text matched {count} times; provide more surrounding context so it is unique."}
+            patched_text = existing_text.replace(search_text, replace_text, 1)
+        elif new_content:
+            patched_text = new_content
+        else:
+            return {"error": "Provide either (search_text + replace_text) or new_content."}
+
+        if patched_text == existing_text:
+            return {"error": "Patched content is identical to current main."}
+
+        # 3. Run isolated /tmp sandbox validation (py_compile + optional test_code)
+        sandbox_log: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="daz_sandbox_") as tmpdir:
+            target = Path(tmpdir) / Path(clean_path).name
+            target.write_text(patched_text, encoding="utf-8")
+
+            if clean_path.endswith(".py"):
+                comp = subprocess.run(
+                    [sys.executable, "-m", "py_compile", str(target)],
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if comp.returncode != 0:
+                    return {
+                        "sandbox_passed": False,
+                        "stage": "py_compile",
+                        "error": (comp.stderr or comp.stdout or "Syntax/compile error").strip()[:1000],
+                    }
+                sandbox_log.append(f"py_compile {target.name}: OK")
+
+            if test_code.strip():
+                test_file = Path(tmpdir) / "_sandbox_test.py"
+                test_file.write_text(test_code, encoding="utf-8")
+                t_res = subprocess.run(
+                    [sys.executable, str(test_file)],
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if t_res.returncode != 0:
+                    return {
+                        "sandbox_passed": False,
+                        "stage": "test_code",
+                        "stdout": (t_res.stdout or "")[:500],
+                        "error": (t_res.stderr or "Test failed").strip()[:1000],
+                    }
+                sandbox_log.append(f"test_code: OK ({(t_res.stdout or '').strip()[:200]})")
+
+        # 4. Open branch + PR on GitHub (never push directly to main)
+        try:
+            headers = self._gh_headers(require_token=True)
+        except ValueError as exc:
+            return {
+                "sandbox_passed": True,
+                "sandbox_log": sandbox_log,
+                "pr_created": False,
+                "note": str(exc),
+            }
+
+        ref_r = requests.get(f"https://api.github.com/repos/{repo}/git/ref/heads/main", headers=headers, timeout=15)
+        if ref_r.status_code != 200:
+            return {"sandbox_passed": True, "pr_created": False, "error": f"Could not read main ref: {ref_r.text[:300]}"}
+        main_sha = ref_r.json()["object"]["sha"]
+
+        branch = f"trainer-fix-{int(time.time())}"
+        br_r = requests.post(
+            f"https://api.github.com/repos/{repo}/git/refs",
+            headers=headers,
+            json={"ref": f"refs/heads/{branch}", "sha": main_sha},
+            timeout=15,
+        )
+        if br_r.status_code not in (200, 201):
+            return {"sandbox_passed": True, "pr_created": False, "error": f"Could not create branch: {br_r.text[:300]}"}
+
+        put_payload: dict[str, Any] = {
+            "message": f"Trainer fix: {title[:72]}",
+            "content": base64.b64encode(patched_text.encode("utf-8")).decode("ascii"),
+            "branch": branch,
+        }
+        if existing_sha:
+            put_payload["sha"] = existing_sha
+
+        put_r = requests.put(
+            f"https://api.github.com/repos/{repo}/contents/{clean_path}",
+            headers=headers,
+            json=put_payload,
+            timeout=15,
+        )
+        if put_r.status_code not in (200, 201):
+            return {"sandbox_passed": True, "pr_created": False, "error": f"Commit failed: {put_r.text[:300]}"}
+
+        pr_body = (
+            f"### Automated Sandbox-Verified Fix from DaZ Trainer\n\n"
+            f"{description}\n\n"
+            f"**Target file:** `{clean_path}`\n"
+            f"**Sandbox checks:**\n" + "\n".join(f"- {line}" for line in sandbox_log)
+        )
+        pr_r = requests.post(
+            f"https://api.github.com/repos/{repo}/pulls",
+            headers=headers,
+            json={"title": title[:120], "head": branch, "base": "main", "body": pr_body},
+            timeout=15,
+        )
+        if pr_r.status_code not in (200, 201):
+            return {"sandbox_passed": True, "pr_created": False, "branch": branch, "error": f"PR failed: {pr_r.text[:300]}"}
+
+        pr_data = pr_r.json()
+        return {
+            "sandbox_passed": True,
+            "sandbox_log": sandbox_log,
+            "pr_created": True,
+            "branch": branch,
+            "pr_number": pr_data.get("number"),
+            "pr_url": pr_data.get("html_url"),
+        }
+
     def _exec_trainer_tool(self, name: str, args: dict[str, Any], chat_id: int) -> str:
         try:
             if name == "run_training_now":
@@ -925,6 +1175,32 @@ class TrainerBot:
                 return json.dumps(self._web_search(str(args["query"]), int(args.get("max_results") or 4)), ensure_ascii=False, default=str)
             if name == "run_python":
                 return json.dumps(self._run_python(str(args["code"])), ensure_ascii=False, default=str)
+            if name == "list_daz_files":
+                return json.dumps(self._list_daz_files(str(args.get("prefix") or "")), ensure_ascii=False, default=str)
+            if name == "read_daz_file":
+                return json.dumps(
+                    self._read_daz_file(
+                        str(args["file_path"]),
+                        int(args.get("start_line") or 1),
+                        int(args["end_line"]) if args.get("end_line") else None,
+                    ),
+                    ensure_ascii=False,
+                    default=str,
+                )
+            if name == "propose_code_fix":
+                return json.dumps(
+                    self._propose_code_fix(
+                        file_path=str(args["file_path"]),
+                        title=str(args["title"]),
+                        description=str(args["description"]),
+                        search_text=str(args.get("search_text") or ""),
+                        replace_text=str(args.get("replace_text") or ""),
+                        new_content=str(args.get("new_content") or ""),
+                        test_code=str(args.get("test_code") or ""),
+                    ),
+                    ensure_ascii=False,
+                    default=str,
+                )
             return json.dumps({"error": f"Unknown tool: {name}"})
         except Exception as exc:
             return json.dumps({"error": str(exc)})

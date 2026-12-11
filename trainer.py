@@ -195,17 +195,17 @@ class TrainerBot:
         self._wake_requested = False
 
     def get_trainer_token(self) -> str:
-        saved = self.memory.recall("_trainer_bot_token").get("_trainer_bot_token")
+        saved = self.memory.recall("_trainer_bot_token").get("value")
         return (str(saved).strip() if saved else "") or self.config.trainer_bot_token
 
     def get_training_chat_id(self) -> int | None:
-        saved = self.memory.recall("_training_chat_id").get("_training_chat_id")
+        saved = self.memory.recall("_training_chat_id").get("value")
         if saved and str(saved).lstrip("-").isdigit():
             return int(str(saved))
         return self.config.training_chat_id
 
     def get_target_interval(self) -> int:
-        saved = self.memory.recall("_trainer_target_interval").get("_trainer_target_interval")
+        saved = self.memory.recall("_trainer_target_interval").get("value")
         if saved and str(saved).isdigit():
             return max(8, min(3600, int(str(saved))))
         return 15
@@ -218,7 +218,7 @@ class TrainerBot:
         return val
 
     def is_enabled(self) -> bool:
-        saved = self.memory.recall("_training_enabled").get("_training_enabled")
+        saved = self.memory.recall("_training_enabled").get("value")
         if saved is not None:
             return str(saved) == "1"
         return bool(self.get_trainer_token() and self.get_training_chat_id() and self.config.train_auto_start)
@@ -237,19 +237,19 @@ class TrainerBot:
     def get_daz_url(self) -> str:
         if self.config.daz_url:
             return self.config.daz_url
-        saved = self.memory.recall("_daz_service_url").get("_daz_service_url")
+        saved = self.memory.recall("_daz_service_url").get("value")
         return str(saved).strip().rstrip("/") if saved else ""
 
     def get_daz_secret(self) -> str:
         if self.config.daz_secret:
             return self.config.daz_secret
-        saved = self.memory.recall("_daz_bridge_secret").get("_daz_bridge_secret")
+        saved = self.memory.recall("_daz_bridge_secret").get("value")
         return str(saved).strip() if saved else ""
 
     # --- Independent Trainer AI Provider System ---
 
     def _load_trainer_providers(self) -> list[dict[str, Any]]:
-        raw = self.memory.recall("_trainer_providers").get("_trainer_providers")
+        raw = self.memory.recall("_trainer_providers").get("value")
         if not raw:
             return []
         try:

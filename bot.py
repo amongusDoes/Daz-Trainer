@@ -93,6 +93,11 @@ async def cmd_providers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+def _looks_like_api_key(val: str) -> bool:
+    v = val.strip()
+    return v.startswith(("sk-", "AIza", "gsk_", "xai-", "ghp_", "hf_", "Bearer "))
+
+
 async def cmd_addapi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.bot_data["config"]
     if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
@@ -100,11 +105,23 @@ async def cmd_addapi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     trainer: TrainerBot = context.bot_data["trainer"]
     args = context.args or []
     if not args:
-        await update.message.reply_text("Usage: /addapi <base_url> [api_key] [model]")
+        await update.message.reply_text("Usage: /addapi <base_url> [model] [api_key]")
         return
     base_url = args[0]
-    api_key = args[1] if len(args) > 1 else ""
-    model = args[2] if len(args) > 2 else ""
+    model = ""
+    api_key = ""
+    if len(args) == 2:
+        if _looks_like_api_key(args[1]):
+            api_key = args[1]
+        elif args[1].lower() not in {"-", "none", "null"}:
+            model = args[1]
+    elif len(args) >= 3:
+        if args[1].lower() in {"-", "none", "null"} or _looks_like_api_key(args[1]):
+            api_key = "" if args[1].lower() in {"-", "none", "null"} else args[1]
+            model = args[2]
+        else:
+            model = args[1]
+            api_key = "" if args[2].lower() in {"-", "none", "null"} else args[2]
     res = await asyncio.to_thread(trainer.add_ai_provider, base_url=base_url, api_key=api_key, model=model, activate=True)
     await update.message.reply_text(json.dumps(res, indent=2, ensure_ascii=False))
 

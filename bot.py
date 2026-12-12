@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +27,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("DazTrainer")
 
-BOT_VERSION = "v1.0 (Standalone Trainer)"
+BOT_VERSION = "v1.1 (Bot-to-Bot + Standalone Trainer)"
+_BOT_CONSECUTIVE_TURNS: dict[int, int] = {}
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -220,14 +222,48 @@ async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_T
     msg = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
-    if not msg or not chat or not user or user.is_bot:
-        return
-    config: Config = context.bot_data["config"]
-    if not _is_owner(user.id, config):
+    if not msg or not chat or not user or user.id == context.bot.id:
         return
 
+    trainer: TrainerBot = context.bot_data["trainer"]
+    memory: MemoryStore = context.bot_data["memory"]
     text = (msg.text or msg.caption or "").strip()
     if not text:
+        return
+
+    if user.is_bot:
+        daz_id = memory.recall("_daz_bot_id").get("value")
+        is_daz_bot = bool(
+            (daz_id and str(user.id) == str(daz_id))
+            or "daz" in (user.username or "").lower()
+        )
+        if not is_daz_bot or trainer._busy:
+            return
+        turns = _BOT_CONSECUTIVE_TURNS.get(chat.id, 0)
+        if turns >= 3:
+            return
+        replied_to_me = bool(
+            msg.reply_to_message
+            and msg.reply_to_message.from_user
+            and msg.reply_to_message.from_user.id == context.bot.id
+        )
+        # Trainer doesn't reply to every single Daz message; skips some to avoid loops
+        if random.random() > (0.75 if replied_to_me else 0.45):
+            return
+        _BOT_CONSECUTIVE_TURNS[chat.id] = turns + 1
+        await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
+        reply_text = await asyncio.to_thread(trainer.reply_to_daz_chat, chat.id, text)
+        if reply_text:
+            # Sometimes quote-reply Daz, sometimes send as a standalone message (no reply)
+            if random.random() < 0.70:
+                await msg.reply_text(reply_text[:4000])
+            else:
+                await context.bot.send_message(chat_id=chat.id, text=reply_text[:4000])
+        return
+
+    _BOT_CONSECUTIVE_TURNS[chat.id] = 0
+    config: Config = context.bot_data["config"]
+    if not _is_owner(user.id, config):
         return
 
     is_private = chat.type == ChatType.PRIVATE
@@ -243,7 +279,6 @@ async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_T
     if not (is_private or replied_to_me or mentioned or called_trainer):
         return
 
-    trainer: TrainerBot = context.bot_data["trainer"]
     await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
     chat_ctx = {
         "chat_id": chat.id,
@@ -258,6 +293,10 @@ async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_T
 
 async def _post_init(application: Application) -> None:
     await application.bot.delete_webhook(drop_pending_updates=True)
+    memory: MemoryStore = application.bot_data["memory"]
+    memory.remember("_trainer_bot_id", str(application.bot.id))
+    if application.bot.username:
+        memory.remember("_trainer_bot_username", application.bot.username)
     trainer: TrainerBot = application.bot_data["trainer"]
     asyncio.create_task(trainer.worker_loop())
     logger.info("Cleared webhook and started TrainerBot worker loop.")

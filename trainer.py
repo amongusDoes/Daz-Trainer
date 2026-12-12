@@ -917,6 +917,7 @@ class TrainerBot:
 
             cat = category if category in TRAINING_CATEGORIES else self._pick_category()
             media_path: Path | None = None
+            self.memory.remember("_trainer_bridge_lock_until", str(time.time() + 20))
             expected = ""
             prompt = ""
             trainer_msg_id: int | None = None
@@ -984,17 +985,20 @@ class TrainerBot:
                 reply_to_message_id=trainer_msg_id,
                 media_path=media_path,
             )
+            self.memory.remember("_trainer_bridge_lock_until", "0")
             if not bridge_res.get("ok"):
                 err = str(bridge_res.get("error") or "Daz bridge error")
                 self._last_run_at = time.time()
                 self._last_summary = f"Bridge error: {err}"
                 if trainer_token and not (autonomous and not self.is_enabled()):
                     short_err = err if len(err) <= 120 else err[:117] + "..."
-                    self._tg_call(
-                        trainer_token,
-                        "sendMessage",
-                        data={"chat_id": chat_id, "text": f"⚠️ Couldn't rate that — {short_err}"},
-                    )
+                    err_data: dict[str, Any] = {"chat_id": chat_id, "text": f"⚠️ Couldn't rate that — {short_err}"}
+                    if trainer_msg_id:
+                        err_data["reply_parameters"] = {
+                            "message_id": int(trainer_msg_id),
+                            "allow_sending_without_reply": True,
+                        }
+                    self._tg_call(trainer_token, "sendMessage", data=err_data)
                 return {"status": "error", "error": err}
 
             daz_reply = str(bridge_res.get("text") or "").strip() or "(no text response)"
@@ -1057,18 +1061,13 @@ class TrainerBot:
                     fu_text = (fu_resp.text or "").strip().strip('"')
                     if fu_text and len(fu_text) <= 240:
                         fu_data: dict[str, Any] = {"chat_id": chat_id, "text": fu_text}
-                        if daz_msg_id:
+                        # Sometimes quote-reply Daz, sometimes send as a standalone message (no reply)
+                        if daz_msg_id and random.random() < 0.65:
                             fu_data["reply_parameters"] = {
                                 "message_id": int(daz_msg_id),
                                 "allow_sending_without_reply": True,
                             }
-                        fu_tg = self._tg_call(trainer_token, "sendMessage", data=fu_data)
-                        fu_msg_id = fu_tg.get("result", {}).get("message_id") if fu_tg.get("ok") else daz_msg_id
-                        self._ask_daz_via_bridge(
-                            chat_id=chat_id,
-                            prompt=fu_text,
-                            reply_to_message_id=fu_msg_id,
-                        )
+                        self._tg_call(trainer_token, "sendMessage", data=fu_data)
                 except Exception as exc:
                     logger.warning("Bot-to-bot follow-up skipped: %s", exc)
 
@@ -1082,6 +1081,7 @@ class TrainerBot:
                 "evaluation": ev,
             }
         finally:
+            self.memory.remember("_trainer_bridge_lock_until", "0")
             self._busy = False
 
     def _gh_headers(self, require_token: bool = False) -> dict[str, str]:
@@ -1487,6 +1487,26 @@ class TrainerBot:
             cur = self.get_target_interval()
             return f"Started autonomous training (every {cur}s)."
         return None
+
+    def reply_to_daz_chat(self, chat_id: int, daz_text: str) -> str:
+        """Generate a natural 1-2 sentence friend/coach reply when Daz speaks in the group."""
+        if not self._get_trainer_provider() or not (daz_text or "").strip():
+            return ""
+        try:
+            resp = self._generate_with_pool(
+                role="training",
+                system_prompt=(
+                    "You are DaZ (Trainer), chatting naturally with your AI friend Daz in a Telegram group. "
+                    "Reply in 1-2 short, natural sentences (English or Hinglish). "
+                    "Do NOT grade, mention scores, or always start with 'Daz,'."
+                ),
+                messages=[{"role": "user", "content": daz_text[:1000]}],
+                tool_schemas=[],
+            )
+            return (resp.text or "").strip().strip('"')
+        except Exception as exc:
+            logger.warning("reply_to_daz_chat failed: %s", exc)
+            return ""
 
     def handle_trainer_turn(self, chat_id: int, user_message: str, chat_type: str, chat_ctx: dict[str, Any]) -> TrainerResponse:
         """Interactive agentic turn for DaZ (Trainer) when the owner talks to or commands the Trainer bot."""

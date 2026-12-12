@@ -808,7 +808,8 @@ class TrainerBot:
             system = (
                 "You are DaZ (Agent One), a human-like QA trainer testing a Telegram AI bot named Daz.\n"
                 "Generate ONE realistic, casual, natural message (1-2 sentences) for Daz in category: "
-                f"'{category}'. Mix casual Hinglish or English naturally like a real person in a group chat.{extra_hint}\n"
+                f"'{category}'. Mix casual Hinglish or English naturally like a real person in a group chat. "
+                "Do NOT invent fake updates, beta versions, announcements, or non-existent files/tools; ask a self-contained question.{extra_hint}\n"
                 "Output ONLY JSON: {\"prompt\": \"...\", \"expected\": \"...\"}"
             )
             try:
@@ -851,7 +852,7 @@ class TrainerBot:
         if provider:
             system = (
                 "You are DaZ (Agent One), grading Daz after a test in a group chat.\n"
-                "CRITICAL: You do NOT see Daz's internal tool calls—only Daz's final reply. Judge ONLY by whether Daz's reply is factually accurate against Expected Behavior and sounds natural & concise (1-3 sentences). NEVER claim Daz 'forgot to call a tool' if Daz's reply already has the correct answer!\n"
+                "CRITICAL: You do NOT see Daz's internal tool calls—only Daz's final reply. Judge ONLY by whether Daz's reply is factually accurate against Expected Behavior and sounds natural & concise (1-3 sentences). NEVER mention internal tools or say 'you should have called a tool' in feedback—judge only the substance and tone of Daz's reply.\n"
                 "Write `feedback` as a natural 1-line human comment (like a friend/coach replying in chat, e.g. 'Clean answer, 9/10!' or '6/10 — you narrated tool names, keep it natural next time.').\n"
                 "Output ONLY JSON: "
                 "{\"score\": 1-10, \"passed\": true/false, \"feedback\": \"natural 1-line reply\", "
@@ -1411,8 +1412,11 @@ class TrainerBot:
 
         start_hit = (
             re.search(r"\b(start|resume|enable|begin|chalu)\b", low)
-            and not re.search(r"\b(stop|pause|don't|dont|do not)\b", low)
-            and any(k in low for k in ("train", "training"))
+            and not re.search(r"\b(stop|pause|don't|dont|do not|mat)\b", low)
+            and (
+                any(k in low for k in ("train", "training", "now", "it", "session", "here"))
+                or low in {"start", "resume", "enable", "chalu", "start from now", "start now"}
+            )
         )
 
         if interval_sec is not None and (start_hit or any(k in low for k in ("train", "training", "interval", "cadence"))):
@@ -1422,11 +1426,11 @@ class TrainerBot:
                     self.set_training_chat(chat_id)
                 self.set_enabled(True)
                 return f"Started autonomous training (every {human_interval}, {applied}s)."
-            # If already running, reschedule next run to the new interval instead of firing in 1s
             if self.is_enabled():
                 self._wake_requested = False
                 self._next_run_at = time.time() + applied
-            return f"Updated training interval to every {human_interval} ({applied}s)."
+                return f"Updated training interval to every {human_interval} ({applied}s). Next episode in {human_interval}."
+            return f"Updated training interval to every {human_interval} ({applied}s). Note: training is currently paused — reply 'start' to begin."
 
         if start_hit:
             if not self.get_training_chat_id():

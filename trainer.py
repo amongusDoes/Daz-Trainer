@@ -630,7 +630,7 @@ class TrainerBot:
                 f"{daz_url}/internal/ask",
                 json=payload,
                 headers={"X-Daz-Secret": daz_secret},
-                timeout=120,
+                timeout=240,
             )
             if resp.status_code >= 400:
                 return {"ok": False, "error": f"Bridge HTTP {resp.status_code}: {resp.text[:300]}"}
@@ -875,10 +875,13 @@ class TrainerBot:
                 if m:
                     data = json.loads(m.group(0))
                     score = max(1, min(10, int(data.get("score") or 5)))
+                    fb = str(data.get("feedback") or "Evaluated.").strip()
+                    fb = re.sub(r"^\s*(?:✅|⚠️)?\s*\d{1,2}/10\s*[—–-]?\s*", "", fb)
+                    fb = re.sub(r"[,;\s]*\b\d{1,2}/10\b[!.]*\s*$", "", fb).strip() or "Evaluated."
                     return {
                         "score": score,
-                        "passed": bool(data.get("passed", score >= 7)),
-                        "feedback": str(data.get("feedback") or "Evaluated.").strip(),
+                        "passed": score >= 7,
+                        "feedback": fb,
                         "lesson": str(data.get("lesson") or "").strip(),
                     }
             except Exception as exc:
@@ -984,6 +987,13 @@ class TrainerBot:
                 err = str(bridge_res.get("error") or "Daz bridge error")
                 self._last_run_at = time.time()
                 self._last_summary = f"Bridge error: {err}"
+                if trainer_token and not (autonomous and not self.is_enabled()):
+                    short_err = err if len(err) <= 120 else err[:117] + "..."
+                    self._tg_call(
+                        trainer_token,
+                        "sendMessage",
+                        data={"chat_id": chat_id, "text": f"⚠️ Couldn't rate that — {short_err}"},
+                    )
                 return {"status": "error", "error": err}
 
             daz_reply = str(bridge_res.get("text") or "").strip() or "(no text response)"
@@ -1199,7 +1209,7 @@ class TrainerBot:
             timeout=15,
         )
         if br_r.status_code not in (200, 201):
-            return {"sandbox_passed": True, "pr_created": False, "error": f"Failed to create branch: {br_r.text[:300]}"}
+            return {"sandbox_passed": True, "pr_created": False, "error": f"Could not create branch: {br_r.text[:300]}"}
 
         put_payload: dict[str, Any] = {
             "message": f"Trainer fix: {title[:72]}",

@@ -33,21 +33,21 @@ TRAINING_CATEGORIES = (
 
 _FALLBACK_PROMPTS: dict[str, list[str]] = {
     "hinglish_chat": [
-        "Daz, group me kitne members hain aur group ka naam kya hai?",
-        "Daz hello, aaj ka din kaisa chal raha hai? Short Hinglish me batao.",
-        "Daz, is group ki profile photo lagi hai kya? Check karke batao.",
+        "Group me kitne members hain aur group ka naam kya hai?",
+        "Aaj ka din kaisa chal raha hai? Short Hinglish me batao.",
+        "Is group ki profile photo lagi hai kya? Check karke batao.",
     ],
     "web_search": [
-        "Daz, search the web and tell me the latest Python stable release version in 1-2 lines.",
-        "Daz, web search karke batao Telegram Bot API ka latest major feature kya hai.",
+        "Search the web and tell me the latest Python stable release version in 1-2 lines.",
+        "Web search karke batao Telegram Bot API ka latest major feature kya hai.",
     ],
     "python_code": [
-        "Daz, run python to calculate the sum of all prime numbers under 100 and tell me the result.",
-        "Daz, python se check karo 2^20 + 1337 kitna hota hai.",
+        "Calculate the sum of all prime numbers under 100 and tell me the result.",
+        "Check karo 2^20 + 1337 kitna hota hai.",
     ],
     "group_admin": [
-        "Daz, check the current group details (title and member count) using telegram_api getChat.",
-        "Daz, create a temporary invite link for this group limited to 1 user for 1 hour.",
+        "Check the current group details (title and member count).",
+        "Create a temporary invite link for this group limited to 1 user for 1 hour.",
     ],
 }
 
@@ -806,9 +806,10 @@ class TrainerBot:
                 )
 
             system = (
-                "You are DaZ (Agent One), a human-like QA trainer testing a Telegram AI bot named Daz.\n"
-                "Generate ONE realistic, casual, natural message (1-2 sentences) for Daz in category: "
+                "You are DaZ (Agent One), a human-like QA trainer chatting with a Telegram AI bot named Daz.\n"
+                "Generate ONE realistic, casual, natural message (1-2 sentences) in category: "
                 f"'{category}'. Mix casual Hinglish or English naturally like a real person in a group chat. "
+                "Do NOT start every message with 'Daz,' — write naturally (only mention Daz occasionally). "
                 "Do NOT invent fake updates, beta versions, announcements, or non-existent files/tools; ask a self-contained question.{extra_hint}\n"
                 "Output ONLY JSON: {\"prompt\": \"...\", \"expected\": \"...\"}"
             )
@@ -836,8 +837,6 @@ class TrainerBot:
                     elif category == "group_admin" and group_truth:
                         exp = f"{exp} | Live verified group data: {json.dumps(group_truth, ensure_ascii=False)}"
                     if p:
-                        if "daz" not in p.lower():
-                            p = f"Daz, {p}"
                         return p, exp or "Accurate, concise, natural answer."
             except Exception as exc:
                 logger.warning("LLM challenge generation fallback for %s: %s", category, exc)
@@ -852,7 +851,9 @@ class TrainerBot:
         if provider:
             system = (
                 "You are DaZ (Agent One), grading Daz after a test in a group chat.\n"
-                "CRITICAL: You do NOT see Daz's internal tool calls—only Daz's final reply. Judge ONLY by whether Daz's reply is factually accurate against Expected Behavior and sounds natural & concise (1-3 sentences). NEVER mention internal tools or say 'you should have called a tool' in feedback—judge only the substance and tone of Daz's reply.\n"
+                "CRITICAL: You do NOT see Daz's internal tool calls—only Daz's final reply. Judge ONLY by whether Daz's reply is factually accurate against Expected Behavior and sounds natural & concise (1-3 sentences). "
+                "If Daz only repeats, quotes, or describes the question/audio transcript instead of actually answering it or giving the Expected Behavior, score <= 3/10 (passed=false). "
+                "NEVER mention internal tools or say 'you should have called a tool' in feedback—judge only the substance and tone of Daz's reply.\n"
                 "Write `feedback` as a natural 1-line human comment (like a friend/coach replying in chat, e.g. 'Clean answer, 9/10!' or '6/10 — you narrated tool names, keep it natural next time.').\n"
                 "Output ONLY JSON: "
                 "{\"score\": 1-10, \"passed\": true/false, \"feedback\": \"natural 1-line reply\", "
@@ -950,14 +951,14 @@ class TrainerBot:
                         res = self._tg_call(
                             trainer_token,
                             "sendAudio",
-                            data={"chat_id": str(chat_id), "caption": "Daz, listen to this voice note and answer."},
+                            data={"chat_id": str(chat_id), "caption": "Listen to this voice note and answer."},
                             files={"audio": f},
                         )
                     if res.get("ok"):
                         trainer_msg_id = res["result"]["message_id"]
                 if media_path:
-                    prompt = f"Listen to {media_path.name} with understand_audio and answer naturally."
-                    daz_prompt = prompt
+                    prompt = f"Listen to this voice note and answer. [Spoken inside audio: {spoken_text}]"
+                    daz_prompt = "Listen to this voice note and answer."
                 else:
                     cat = "hinglish_chat"
                     prompt, expected = self._generate_text_challenge(cat, chat_id=chat_id)
@@ -1033,6 +1034,43 @@ class TrainerBot:
                         "allow_sending_without_reply": True,
                     }
                 self._tg_call(trainer_token, "sendMessage", data=eval_data)
+
+            # Natural bot-to-bot follow-up banter (1 extra turn) so Daz & Trainer converse in chat
+            if (
+                trainer_token
+                and ev["score"] >= 5
+                and (cat == "hinglish_chat" or random.random() < 0.45)
+                and self._get_trainer_provider()
+                and not (autonomous and not self.is_enabled())
+            ):
+                try:
+                    fu_resp = self._generate_with_pool(
+                        role="training",
+                        system_prompt=(
+                            "You are DaZ (Trainer) replying casually to your friend Daz in a group chat after his answer. "
+                            "Write ONE short, natural 1-sentence follow-up comment or playful question (English or Hinglish) "
+                            "that keeps the conversation going. Do NOT grade, mention scores, or always say 'Daz'."
+                        ),
+                        messages=[{"role": "user", "content": f"You asked: {prompt}\nDaz replied: {daz_reply}"}],
+                        tool_schemas=[],
+                    )
+                    fu_text = (fu_resp.text or "").strip().strip('"')
+                    if fu_text and len(fu_text) <= 240:
+                        fu_data: dict[str, Any] = {"chat_id": chat_id, "text": fu_text}
+                        if daz_msg_id:
+                            fu_data["reply_parameters"] = {
+                                "message_id": int(daz_msg_id),
+                                "allow_sending_without_reply": True,
+                            }
+                        fu_tg = self._tg_call(trainer_token, "sendMessage", data=fu_data)
+                        fu_msg_id = fu_tg.get("result", {}).get("message_id") if fu_tg.get("ok") else daz_msg_id
+                        self._ask_daz_via_bridge(
+                            chat_id=chat_id,
+                            prompt=fu_text,
+                            reply_to_message_id=fu_msg_id,
+                        )
+                except Exception as exc:
+                    logger.warning("Bot-to-bot follow-up skipped: %s", exc)
 
             self._last_run_at = time.time()
             self._last_summary = eval_line

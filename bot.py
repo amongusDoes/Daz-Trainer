@@ -251,13 +251,18 @@ async def cmd_stopdaz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(f"Failed to stop Daz: {exc}")
 
 
+def _start_daz_on_render(config: Config) -> None:
+    _render_api_call(config, "POST", "/resume")
+    _render_api_call(config, "POST", "/deploys")
+
+
 async def cmd_startdaz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     config: Config = context.bot_data["config"]
     if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
         return
     try:
-        await asyncio.to_thread(_render_api_call, config, "POST", "/resume")
-        await update.message.reply_text("▶️ Daz resumed on Render (starting up).")
+        await asyncio.to_thread(_start_daz_on_render, config)
+        await update.message.reply_text("▶️ Daz resumed and deploy triggered on Render (will be online in ~1 min).")
     except Exception as exc:
         await update.message.reply_text(f"Failed to start Daz: {exc}")
 

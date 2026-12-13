@@ -54,6 +54,12 @@ class Config:
     daz_repo: str = field(
         default_factory=lambda: os.getenv("DAZ_REPO", "amongusDoes/Daz").strip()
     )
+    render_api_key: str = field(
+        default_factory=lambda: os.getenv("RENDER_API_KEY", "").strip()
+    )
+    render_service_id: str = field(
+        default_factory=lambda: os.getenv("RENDER_SERVICE_ID", "srv-dcd36140916s73b6rodg").strip()
+    )
     owner_ids: set[int] = field(
         default_factory=lambda: _parse_int_set(os.getenv("OWNER_IDS", ""))
     )

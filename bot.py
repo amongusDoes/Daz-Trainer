@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import sys
+import requests
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -72,7 +73,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "Hey! I'm DaZ (Trainer) — Daz's autonomous QA coach.\n"
-        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /files, /read, /providers, /addapi, /setpool."
+        "Talk to me naturally (e.g. 'start training', 'train every 10s', 'test Daz on X') or use /train, /status, /files, /read, /providers, /addapi, /setpool, /stopdaz, /startdaz, /dazstatus."
     )
 
 
@@ -218,6 +219,66 @@ async def cmd_train(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Usage: /train [status|here|on|off|now|<seconds>]")
 
 
+
+def _render_api_call(config: Config, method: str, suffix: str = "") -> dict:
+    if not config.render_api_key:
+        raise RuntimeError("RENDER_API_KEY is not configured.")
+    if not config.render_service_id:
+        raise RuntimeError("RENDER_SERVICE_ID is not configured.")
+    url = f"https://api.render.com/v1/services/{config.render_service_id}{suffix}"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {config.render_api_key}",
+    }
+    resp = requests.request(method, url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    if resp.text.strip():
+        try:
+            return resp.json()
+        except ValueError:
+            return {}
+    return {}
+
+
+async def cmd_stopdaz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    try:
+        await asyncio.to_thread(_render_api_call, config, "POST", "/suspend")
+        await update.message.reply_text("⏸️ Daz suspended on Render (stopped using monthly hours).")
+    except Exception as exc:
+        await update.message.reply_text(f"Failed to stop Daz: {exc}")
+
+
+async def cmd_startdaz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    try:
+        await asyncio.to_thread(_render_api_call, config, "POST", "/resume")
+        await update.message.reply_text("▶️ Daz resumed on Render (starting up).")
+    except Exception as exc:
+        await update.message.reply_text(f"Failed to start Daz: {exc}")
+
+
+async def cmd_dazstatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    if not update.message or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    try:
+        data = await asyncio.to_thread(_render_api_call, config, "GET")
+        suspended = data.get("suspended", "unknown")
+        if suspended == "suspended":
+            await update.message.reply_text("⏸️ Daz is currently suspended (stopped).")
+        elif suspended == "not_suspended":
+            await update.message.reply_text("▶️ Daz is currently active (running).")
+        else:
+            await update.message.reply_text(f"Daz Render status: {suspended}")
+    except Exception as exc:
+        await update.message.reply_text(f"Failed to check Daz status: {exc}")
+
+
 async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
@@ -337,6 +398,9 @@ def main() -> None:
     app.add_handler(CommandHandler("providers", cmd_providers))
     app.add_handler(CommandHandler("addapi", cmd_addapi))
     app.add_handler(CommandHandler("setpool", cmd_setpool))
+    app.add_handler(CommandHandler("stopdaz", cmd_stopdaz))
+    app.add_handler(CommandHandler("startdaz", cmd_startdaz))
+    app.add_handler(CommandHandler("dazstatus", cmd_dazstatus))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_trainer_message)
     )

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import sys
 import requests
 import threading
@@ -47,12 +48,22 @@ class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
         if path == "/vision/health":
+            try:
+                cwd_free = round(shutil.disk_usage(".").free / (1024 * 1024), 1)
+            except Exception:
+                cwd_free = -1
+            try:
+                tmp_free = round(shutil.disk_usage("/tmp").free / (1024 * 1024), 1)
+            except Exception:
+                tmp_free = -1
             self._send_json(
                 200,
                 {
                     "status": "ok",
                     "model": SMOLVLM_MODEL_ID,
                     "loaded": is_model_loaded(),
+                    "disk_free_mb": cwd_free,
+                    "tmp_free_mb": tmp_free,
                 },
             )
             return

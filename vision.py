@@ -227,7 +227,7 @@ def tag_emoji_with_smolvlm(
 def analyze_image_with_smolvlm(
     image_bytes: bytes,
     prompt: str = "Describe this image clearly and concisely.",
-    max_new_tokens: int = 160,
+    max_new_tokens: int = 80,
 ) -> dict[str, str]:
     """Run general SmolVLM-256M image analysis on any photo/screenshot."""
     if not image_bytes:
@@ -241,7 +241,7 @@ def analyze_image_with_smolvlm(
 
     with Image.open(io.BytesIO(image_bytes)) as raw_img:
         image = raw_img.convert("RGB")
-        image.thumbnail((768, 768))
+        image.thumbnail((384, 384))
 
     user_prompt = (prompt or "Describe this image clearly and concisely.").strip()
     messages = [
@@ -261,7 +261,7 @@ def analyze_image_with_smolvlm(
         with torch.no_grad():
             generated_ids = model.generate(
                 **inputs,
-                max_new_tokens=max(16, min(int(max_new_tokens or 160), 256)),
+                max_new_tokens=max(16, min(int(max_new_tokens or 80), 128)),
                 do_sample=False,
             )
 

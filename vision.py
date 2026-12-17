@@ -154,3 +154,53 @@ def tag_emoji_with_smolvlm(
         "meaning": f"emoji: {fallback_emoji}" if fallback_emoji else "custom",
         "model": SMOLVLM_MODEL_ID,
     }
+
+
+def analyze_image_with_smolvlm(
+    image_bytes: bytes,
+    prompt: str = "Describe this image clearly and concisely.",
+    max_new_tokens: int = 160,
+) -> dict[str, str]:
+    """Run general SmolVLM-256M image analysis on any photo/screenshot."""
+    if not image_bytes:
+        raise ValueError("Empty image bytes provided to SmolVLM.")
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError("Pillow is required for SmolVLM image loading.") from exc
+
+    processor, model, device = _load_smolvlm()
+
+    with Image.open(io.BytesIO(image_bytes)) as raw_img:
+        image = raw_img.convert("RGB")
+        image.thumbnail((768, 768))
+
+    user_prompt = (prompt or "Describe this image clearly and concisely.").strip()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "text", "text": user_prompt},
+            ],
+        }
+    ]
+    chat_prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    inputs = processor(text=chat_prompt, images=[image], return_tensors="pt").to(device)
+
+    import torch
+    with _INFER_LOCK:
+        with torch.no_grad():
+            generated_ids = model.generate(
+                **inputs,
+                max_new_tokens=max(16, min(int(max_new_tokens or 160), 256)),
+                do_sample=False,
+            )
+
+    prompt_len = inputs["input_ids"].shape[1]
+    out_ids = generated_ids[:, prompt_len:]
+    analysis = processor.batch_decode(out_ids, skip_special_tokens=True)[0].strip()
+    return {
+        "analysis": analysis,
+        "model": SMOLVLM_MODEL_ID,
+    }

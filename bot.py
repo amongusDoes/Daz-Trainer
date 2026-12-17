@@ -22,7 +22,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
-from vision import SMOLVLM_MODEL_ID, is_model_loaded, tag_emoji_with_smolvlm
+from vision import SMOLVLM_MODEL_ID, analyze_image_with_smolvlm, is_model_loaded, tag_emoji_with_smolvlm
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -63,6 +63,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "bot": "DaZ (Trainer)",
                 "version": BOT_VERSION,
                 "vision_endpoint": "/vision/tag-emoji",
+                "vision_analyze_endpoint": "/vision/analyze",
                 "vision_model": SMOLVLM_MODEL_ID,
                 "vision_loaded": is_model_loaded(),
             },
@@ -70,7 +71,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
-        if path != "/vision/tag-emoji":
+        if path not in {"/vision/tag-emoji", "/vision/analyze"}:
             self._send_json(404, {"status": "error", "error": "Not found"})
             return
 
@@ -108,6 +109,21 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
         if not image_bytes:
             self._send_json(400, {"status": "error", "error": "Decoded image is empty"})
+            return
+
+        if path == "/vision/analyze":
+            prompt = str(data.get("prompt") or "Describe this image clearly and concisely.").strip()
+            max_new_tokens = data.get("max_new_tokens", 160)
+            try:
+                result = analyze_image_with_smolvlm(
+                    image_bytes,
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens,
+                )
+                self._send_json(200, {"status": "ok", **result})
+            except Exception as exc:
+                logger.exception("SmolVLM /vision/analyze failed")
+                self._send_json(500, {"status": "error", "error": str(exc)})
             return
 
         fallback_emoji = str(data.get("fallback_emoji") or "").strip()
@@ -366,6 +382,33 @@ async def cmd_dazstatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(f"Failed to check Daz status: {exc}")
 
 
+async def cmd_testvision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config: Config = context.bot_data["config"]
+    msg = update.effective_message
+    if not msg or not _is_owner(update.effective_user.id if update.effective_user else None, config):
+        return
+    target = msg if (msg.photo or msg.sticker) else msg.reply_to_message
+    file_id = ""
+    if target:
+        if target.photo:
+            file_id = target.photo[-1].file_id
+        elif target.sticker:
+            thumb = target.sticker.thumbnail
+            file_id = thumb.file_id if thumb else target.sticker.file_id
+    if not file_id:
+        await msg.reply_text("Reply to a photo/sticker (or send one with caption) using: /testvision [optional question]")
+        return
+    prompt = " ".join(context.args or []).strip() or "Describe this image clearly and concisely."
+    await msg.reply_text("Analyzing image with SmolVLM-256M (first run downloads/loads the model)...")
+    try:
+        tg_file = await context.bot.get_file(file_id)
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
+        res = await asyncio.to_thread(analyze_image_with_smolvlm, raw_bytes, prompt)
+        await msg.reply_text(f"SmolVLM-256M Analysis:\n{res.get('analysis', '')[:3800]}")
+    except Exception as exc:
+        await msg.reply_text(f"Vision test failed: {exc}")
+
+
 async def handle_trainer_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
@@ -488,6 +531,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stopdaz", cmd_stopdaz))
     app.add_handler(CommandHandler("startdaz", cmd_startdaz))
     app.add_handler(CommandHandler("dazstatus", cmd_dazstatus))
+    app.add_handler(CommandHandler("testvision", cmd_testvision))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_trainer_message)
     )

@@ -159,6 +159,10 @@ def describe_emoji_with_smolvlm(
         }
     ]
     prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    try:
+        processor.image_processor.do_image_splitting = False
+    except Exception:
+        pass
     inputs = processor(text=prompt, images=[image], return_tensors="pt").to(device)
 
     import torch
@@ -254,6 +258,10 @@ def analyze_image_with_smolvlm(
         }
     ]
     chat_prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    try:
+        processor.image_processor.do_image_splitting = False
+    except Exception:
+        pass
     inputs = processor(text=chat_prompt, images=[image], return_tensors="pt").to(device)
 
     import torch

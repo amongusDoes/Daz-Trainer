@@ -1,22 +1,88 @@
-"""Lazy-loaded SmolVLM-256M vision helper for custom emoji tagging (no API keys required)."""
+"""Lazy-loaded SmolVLM-256M vision helper for custom emoji tagging & image analysis (no API keys required).
+
+Automatically stores temp files, pip packages, and Hugging Face weights under ./.smolvlm_cache
+so hosts with a tiny /tmp (e.g. 100 MB on altare.gg) never hit [Errno 28] No space left on device.
+"""
 
 import io
 import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("DazTrainer.Vision")
 
 SMOLVLM_MODEL_ID = os.getenv("SMOLVLM_MODEL", "HuggingFaceTB/SmolVLM-256M-Instruct").strip()
 
+_BASE_DIR = Path(__file__).resolve().parent
+_CACHE_ROOT = Path(os.getenv("SMOLVLM_CACHE_DIR", str(_BASE_DIR / ".smolvlm_cache"))).resolve()
+_TMP_DIR = _CACHE_ROOT / "tmp"
+_LIBS_DIR = _CACHE_ROOT / "libs"
+_HF_DIR = _CACHE_ROOT / "hf"
+
 _LOAD_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
 _PROCESSOR: Any = None
 _MODEL: Any = None
 _DEVICE: str = "cpu"
+
+
+def _prepare_cache_env() -> None:
+    """Point temp, Hugging Face, and PyTorch caches at the spacious app disk instead of /tmp."""
+    for d in (_CACHE_ROOT, _TMP_DIR, _LIBS_DIR, _HF_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(_TMP_DIR)
+    os.environ["TEMP"] = str(_TMP_DIR)
+    os.environ["TMP"] = str(_TMP_DIR)
+    os.environ["HF_HOME"] = str(_HF_DIR)
+    os.environ["TRANSFORMERS_CACHE"] = str(_HF_DIR / "hub")
+    os.environ["TORCH_HOME"] = str(_CACHE_ROOT / "torch")
+    if str(_LIBS_DIR) not in sys.path:
+        sys.path.insert(0, str(_LIBS_DIR))
+
+
+def _ensure_vision_deps() -> tuple[Any, Any, Any]:
+    """Import torch & transformers, installing CPU-only wheels into ./.smolvlm_cache/libs if absent."""
+    _prepare_cache_env()
+    try:
+        import torch
+        from transformers import AutoModelForVision2Seq, AutoProcessor
+        return torch, AutoModelForVision2Seq, AutoProcessor
+    except ImportError:
+        logger.info("Installing CPU-only torch + transformers into %s (avoiding small /tmp)...", _LIBS_DIR)
+        env = os.environ.copy()
+        env["TMPDIR"] = str(_TMP_DIR)
+        env["TEMP"] = str(_TMP_DIR)
+        env["TMP"] = str(_TMP_DIR)
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--target",
+            str(_LIBS_DIR),
+            "--extra-index-url",
+            "https://download.pytorch.org/whl/cpu",
+            "torch>=2.2.0",
+            "transformers>=4.49.0",
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or "")[-800:]
+            raise RuntimeError(f"Auto-install of SmolVLM deps failed: {tail}")
+        import importlib
+        importlib.invalidate_caches()
+        if str(_LIBS_DIR) not in sys.path:
+            sys.path.insert(0, str(_LIBS_DIR))
+        import torch
+        from transformers import AutoModelForVision2Seq, AutoProcessor
+        return torch, AutoModelForVision2Seq, AutoProcessor
 
 
 def is_model_loaded() -> bool:
@@ -32,22 +98,17 @@ def _load_smolvlm() -> tuple[Any, Any, str]:
     with _LOAD_LOCK:
         if _MODEL is not None and _PROCESSOR is not None:
             return _PROCESSOR, _MODEL, _DEVICE
-        try:
-            import torch
-            from transformers import AutoModelForVision2Seq, AutoProcessor
-        except ImportError as exc:
-            raise RuntimeError(
-                "SmolVLM dependencies are missing. Install torch, transformers, and Pillow."
-            ) from exc
+        torch, AutoModelForVision2Seq, AutoProcessor = _ensure_vision_deps()
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
-        logger.info("Loading SmolVLM model %s on %s...", SMOLVLM_MODEL_ID, device)
-        processor = AutoProcessor.from_pretrained(SMOLVLM_MODEL_ID)
+        logger.info("Loading SmolVLM model %s on %s (cache=%s)...", SMOLVLM_MODEL_ID, device, _HF_DIR)
+        processor = AutoProcessor.from_pretrained(SMOLVLM_MODEL_ID, cache_dir=str(_HF_DIR))
         model = AutoModelForVision2Seq.from_pretrained(
             SMOLVLM_MODEL_ID,
             torch_dtype=dtype,
             _attn_implementation="eager",
+            cache_dir=str(_HF_DIR),
         ).to(device)
         model.eval()
         _PROCESSOR, _MODEL, _DEVICE = processor, model, device
@@ -73,7 +134,6 @@ def describe_emoji_with_smolvlm(
 
     with Image.open(io.BytesIO(image_bytes)) as raw_img:
         image = raw_img.convert("RGB")
-        # Keep sticker inputs compact (max 512px) for lower CPU RAM usage & faster inference.
         image.thumbnail((512, 512))
 
     prompt_text = (

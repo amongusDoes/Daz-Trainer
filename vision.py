@@ -49,10 +49,18 @@ def _prepare_cache_env() -> None:
 def _ensure_vision_deps() -> tuple[Any, Any, Any]:
     """Import torch & transformers, installing CPU-only wheels into ./.smolvlm_cache/libs if absent."""
     _prepare_cache_env()
+    def _import_model_cls():
+        from transformers import AutoProcessor
+        try:
+            from transformers import AutoModelForImageTextToText as _M
+        except ImportError:
+            from transformers import AutoModelForVision2Seq as _M
+        return _M, AutoProcessor
+
     try:
         import torch
-        from transformers import AutoModelForVision2Seq, AutoProcessor
-        return torch, AutoModelForVision2Seq, AutoProcessor
+        _M, AutoProcessor = _import_model_cls()
+        return torch, _M, AutoProcessor
     except ImportError:
         logger.info("Installing CPU-only torch + transformers into %s (avoiding small /tmp)...", _LIBS_DIR)
         env = os.environ.copy()
@@ -81,8 +89,8 @@ def _ensure_vision_deps() -> tuple[Any, Any, Any]:
         if str(_LIBS_DIR) not in sys.path:
             sys.path.insert(0, str(_LIBS_DIR))
         import torch
-        from transformers import AutoModelForVision2Seq, AutoProcessor
-        return torch, AutoModelForVision2Seq, AutoProcessor
+        _M, AutoProcessor = _import_model_cls()
+        return torch, _M, AutoProcessor
 
 
 def is_model_loaded() -> bool:

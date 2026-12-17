@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
+from vision import SMOLVLM_MODEL_ID, is_model_loaded, tag_emoji_with_smolvlm
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -28,7 +30,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("DazTrainer")
 
-BOT_VERSION = "v1.1 (Bot-to-Bot + Standalone Trainer)"
+BOT_VERSION = "v1.2 (Bot-to-Bot + Standalone Trainer + SmolVLM Vision)"
+_MAX_VISION_BODY_BYTES = 12 * 1024 * 1024
 _BOT_CONSECUTIVE_TURNS: dict[int, int] = {}
 
 
@@ -42,7 +45,86 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self) -> None:
-        self._send_json(200, {"status": "ok", "bot": "DaZ (Trainer)", "version": BOT_VERSION})
+        path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/vision/health":
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "model": SMOLVLM_MODEL_ID,
+                    "loaded": is_model_loaded(),
+                },
+            )
+            return
+        self._send_json(
+            200,
+            {
+                "status": "ok",
+                "bot": "DaZ (Trainer)",
+                "version": BOT_VERSION,
+                "vision_endpoint": "/vision/tag-emoji",
+                "vision_model": SMOLVLM_MODEL_ID,
+                "vision_loaded": is_model_loaded(),
+            },
+        )
+
+    def do_POST(self) -> None:
+        path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path != "/vision/tag-emoji":
+            self._send_json(404, {"status": "error", "error": "Not found"})
+            return
+
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"status": "error", "error": "Invalid Content-Length"})
+            return
+
+        if content_len <= 0 or content_len > _MAX_VISION_BODY_BYTES:
+            self._send_json(400, {"status": "error", "error": "Invalid request body size"})
+            return
+
+        try:
+            raw_body = self.rfile.read(content_len)
+            data = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+        except Exception as exc:
+            self._send_json(400, {"status": "error", "error": f"Invalid JSON: {exc}"})
+            return
+
+        img_b64 = str(data.get("image_base64") or "").strip()
+        if not img_b64:
+            self._send_json(400, {"status": "error", "error": "image_base64 is required"})
+            return
+        if "," in img_b64 and img_b64.startswith("data:"):
+            img_b64 = img_b64.split(",", 1)[1]
+
+        try:
+            image_bytes = base64.b64decode(img_b64, validate=False)
+        except Exception as exc:
+            self._send_json(400, {"status": "error", "error": f"Invalid base64 image: {exc}"})
+            return
+
+        if not image_bytes:
+            self._send_json(400, {"status": "error", "error": "Decoded image is empty"})
+            return
+
+        fallback_emoji = str(data.get("fallback_emoji") or "").strip()
+        pack_name = str(data.get("pack_name") or "").strip()
+        max_new_tokens = data.get("max_new_tokens", 40)
+
+        try:
+            result = tag_emoji_with_smolvlm(
+                image_bytes,
+                fallback_emoji=fallback_emoji,
+                pack_name=pack_name,
+                max_new_tokens=max_new_tokens,
+            )
+            self._send_json(200, {"status": "ok", **result})
+        except Exception as exc:
+            logger.exception("SmolVLM /vision/tag-emoji failed")
+            self._send_json(500, {"status": "error", "error": str(exc)})
 
     def do_HEAD(self) -> None:
         self.send_response(200)

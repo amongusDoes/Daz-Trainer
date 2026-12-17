@@ -42,6 +42,9 @@ def _prepare_cache_env() -> None:
     os.environ["HF_HOME"] = str(_HF_DIR)
     os.environ["TRANSFORMERS_CACHE"] = str(_HF_DIR / "hub")
     os.environ["TORCH_HOME"] = str(_CACHE_ROOT / "torch")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     if str(_LIBS_DIR) not in sys.path:
         sys.path.insert(0, str(_LIBS_DIR))
 
@@ -107,6 +110,11 @@ def _load_smolvlm() -> tuple[Any, Any, str]:
         if _MODEL is not None and _PROCESSOR is not None:
             return _PROCESSOR, _MODEL, _DEVICE
         torch, AutoModelForVision2Seq, AutoProcessor = _ensure_vision_deps()
+        try:
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
+        except Exception:
+            pass
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
@@ -161,6 +169,7 @@ def describe_emoji_with_smolvlm(
     prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
     try:
         processor.image_processor.do_image_splitting = False
+        processor.image_processor.size = {"longest_edge": 512}
     except Exception:
         pass
     inputs = processor(text=prompt, images=[image], return_tensors="pt").to(device)
@@ -260,6 +269,7 @@ def analyze_image_with_smolvlm(
     chat_prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
     try:
         processor.image_processor.do_image_splitting = False
+        processor.image_processor.size = {"longest_edge": 512}
     except Exception:
         pass
     inputs = processor(text=chat_prompt, images=[image], return_tensors="pt").to(device)

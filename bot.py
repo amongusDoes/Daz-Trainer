@@ -23,7 +23,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
-from vision import SMOLVLM_MODEL_ID, analyze_image_with_smolvlm, is_model_loaded, tag_emoji_with_smolvlm
+from vision import analyze_image_with_vision, get_vision_config, is_vision_configured, tag_emoji_with_vision
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -31,7 +31,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("DazTrainer")
 
-BOT_VERSION = "v1.2 (Bot-to-Bot + Standalone Trainer + SmolVLM Vision)"
+BOT_VERSION = "v1.3 (Bot-to-Bot + Standalone Trainer + OpenAI-Compatible Vision)"
 _MAX_VISION_BODY_BYTES = 12 * 1024 * 1024
 _BOT_CONSECUTIVE_TURNS: dict[int, int] = {}
 
@@ -60,8 +60,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
-                    "model": SMOLVLM_MODEL_ID,
-                    "loaded": is_model_loaded(),
+                    "model": get_vision_config()[2],
+                    "loaded": is_vision_configured(),
                     "disk_free_mb": cwd_free,
                     "tmp_free_mb": tmp_free,
                 },
@@ -75,8 +75,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "version": BOT_VERSION,
                 "vision_endpoint": "/vision/tag-emoji",
                 "vision_analyze_endpoint": "/vision/analyze",
-                "vision_model": SMOLVLM_MODEL_ID,
-                "vision_loaded": is_model_loaded(),
+                "vision_model": get_vision_config()[2],
+                "vision_loaded": is_vision_configured(),
             },
         )
 
@@ -126,14 +126,14 @@ class _HealthHandler(BaseHTTPRequestHandler):
             prompt = str(data.get("prompt") or "Describe this image clearly and concisely.").strip()
             max_new_tokens = data.get("max_new_tokens", 160)
             try:
-                result = analyze_image_with_smolvlm(
+                result = analyze_image_with_vision(
                     image_bytes,
                     prompt=prompt,
                     max_new_tokens=max_new_tokens,
                 )
                 self._send_json(200, {"status": "ok", **result})
             except Exception as exc:
-                logger.exception("SmolVLM /vision/analyze failed")
+                logger.exception("OpenAI-compatible /vision/analyze failed")
                 self._send_json(500, {"status": "error", "error": str(exc)})
             return
 
@@ -142,7 +142,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         max_new_tokens = data.get("max_new_tokens", 40)
 
         try:
-            result = tag_emoji_with_smolvlm(
+            result = tag_emoji_with_vision(
                 image_bytes,
                 fallback_emoji=fallback_emoji,
                 pack_name=pack_name,
@@ -150,7 +150,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, {"status": "ok", **result})
         except Exception as exc:
-            logger.exception("SmolVLM /vision/tag-emoji failed")
+            logger.exception("OpenAI-compatible /vision/tag-emoji failed")
             self._send_json(500, {"status": "error", "error": str(exc)})
 
     def do_HEAD(self) -> None:
@@ -410,12 +410,12 @@ async def cmd_testvision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("Reply to a photo/sticker (or send one with caption) using: /testvision [optional question]")
         return
     prompt = " ".join(context.args or []).strip() or "Describe this image clearly and concisely."
-    await msg.reply_text("Analyzing image with SmolVLM-256M (first run downloads/loads the model)...")
+    await msg.reply_text("Analyzing image with vision endpoint...")
     try:
         tg_file = await context.bot.get_file(file_id)
         raw_bytes = bytes(await tg_file.download_as_bytearray())
-        res = await asyncio.to_thread(analyze_image_with_smolvlm, raw_bytes, prompt)
-        await msg.reply_text(f"SmolVLM-256M Analysis:\n{res.get('analysis', '')[:3800]}")
+        res = await asyncio.to_thread(analyze_image_with_vision, raw_bytes, prompt)
+        await msg.reply_text(f"Vision Analysis ({res.get('model', 'vision')}):\n{res.get('analysis', '')[:3800]}")
     except Exception as exc:
         await msg.reply_text(f"Vision test failed: {exc}")
 

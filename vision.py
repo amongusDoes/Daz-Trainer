@@ -152,10 +152,7 @@ def describe_emoji_with_smolvlm(
         image = raw_img.convert("RGB")
         image.thumbnail((512, 512))
 
-    prompt_text = (
-        "Name the single icon, object, or emotion in this image using 1 to 3 simple lowercase words only. "
-        f"Pack: {pack_name or 'emoji'}. Hint emoji: {fallback_emoji or 'none'}."
-    )
+    prompt_text = "Describe what object, symbol, or emotion this image shows in one short English phrase. No emojis."
     messages = [
         {
             "role": "user",

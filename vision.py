@@ -153,9 +153,8 @@ def describe_emoji_with_smolvlm(
         image.thumbnail((512, 512))
 
     prompt_text = (
-        "Look at this custom emoji sticker and reply ONLY with valid JSON: "
-        '{"tag": "<one lowercase English word>", "meaning": "<3-5 word description>"}. '
-        f"Pack: {pack_name or 'unknown'}. Base emoji: {fallback_emoji or 'unknown'}."
+        "Name the single icon, object, or emotion in this image using 1 to 3 simple lowercase words only. "
+        f"Pack: {pack_name or 'emoji'}. Hint emoji: {fallback_emoji or 'none'}."
     )
     messages = [
         {
@@ -222,12 +221,24 @@ def tag_emoji_with_smolvlm(
         except ValueError:
             pass
 
-    first_word = cleaned_raw.strip().lower().split()[0] if cleaned_raw.strip() else ""
-    tok = re.sub(r"[^a-z0-9_-]", "", first_word)
+    _STOP = {
+        "the", "a", "an", "this", "that", "it", "its", "is", "are", "was",
+        "in", "on", "of", "to", "for", "with", "and", "or", "at", "by", "from",
+        "image", "picture", "photo", "icon", "sticker", "emoji", "symbol",
+        "graphic", "logo", "illustration", "drawing", "shows", "show", "depicts",
+        "depict", "contains", "contain", "there", "here", "looks", "like",
+        "simple", "small", "big", "black", "white", "color", "colored",
+    }
+    words = [
+        re.sub(r"[^a-z0-9_-]", "", w.lower())
+        for w in re.split(r"[\s,.;:!?/\\]+", cleaned_raw)
+    ]
+    meaningful = [w for w in words if len(w) >= 2 and w not in _STOP]
+    tok = meaningful[0] if meaningful else next((w for w in words if len(w) >= 2), "")
     if tok:
         return {
             "tag": tok[:24],
-            "meaning": f"smolvlm: {cleaned_raw[:120]}",
+            "meaning": (cleaned_raw[:140] or tok),
             "model": SMOLVLM_MODEL_ID,
         }
     return {

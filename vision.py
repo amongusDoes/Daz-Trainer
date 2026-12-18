@@ -132,27 +132,61 @@ def _load_smolvlm() -> tuple[Any, Any, str]:
         return _PROCESSOR, _MODEL, _DEVICE
 
 
+def _prepare_emoji_image(image_bytes: bytes, target_size: int = 384):
+    """Composite transparent emoji icons onto a contrasting solid background, pad, and upscale."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image_bytes)) as raw_img:
+        rgba = raw_img.convert("RGBA")
+        # Measure brightness of opaque pixels so light icons sit on dark bg and dark icons on white bg.
+        sample = rgba.copy()
+        sample.thumbnail((64, 64))
+        lum_vals = [
+            (r + g + b) / 3.0
+            for r, g, b, a in sample.getdata()
+            if a > 32
+        ]
+        avg_lum = (sum(lum_vals) / len(lum_vals)) if lum_vals else 128.0
+        bg_color = (24, 24, 28, 255) if avg_lum >= 128 else (255, 255, 255, 255)
+
+        composited = Image.new("RGBA", rgba.size, bg_color)
+        composited.alpha_composite(rgba)
+        rgb = composited.convert("RGB")
+
+        # Upscale tiny icons with clean margin so SmolVLM sees crisp edges.
+        inner = int(target_size * 0.8)
+        if max(rgb.size) > 0:
+            scale = inner / max(rgb.size)
+            new_w = max(1, int(round(rgb.width * scale)))
+            new_h = max(1, int(round(rgb.height * scale)))
+            rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        padded = Image.new("RGB", (target_size, target_size), bg_color[:3])
+        padded.paste(rgb, ((target_size - rgb.width) // 2, (target_size - rgb.height) // 2))
+        return padded
+
+
 def describe_emoji_with_smolvlm(
     image_bytes: bytes,
     fallback_emoji: str = "",
     pack_name: str = "",
-    max_new_tokens: int = 40,
+    max_new_tokens: int = 24,
 ) -> str:
     """Run SmolVLM-256M inference on a single sticker/emoji thumbnail."""
     if not image_bytes:
         raise ValueError("Empty image bytes provided to SmolVLM.")
     try:
-        from PIL import Image
+        from PIL import Image  # noqa: F401
     except ImportError as exc:
         raise RuntimeError("Pillow is required for SmolVLM image loading.") from exc
 
     processor, model, device = _load_smolvlm()
+    image = _prepare_emoji_image(image_bytes, target_size=384)
 
-    with Image.open(io.BytesIO(image_bytes)) as raw_img:
-        image = raw_img.convert("RGB")
-        image.thumbnail((512, 512))
-
-    prompt_text = "Describe what object, symbol, or emotion this image shows in one short English phrase. No emojis."
+    prompt_text = (
+        "Name the single object, icon, or symbol shown in this image using 1 to 3 words only. "
+        "No sentences, no punctuation, no emojis."
+    )
     messages = [
         {
             "role": "user",
@@ -219,12 +253,13 @@ def tag_emoji_with_smolvlm(
             pass
 
     _STOP = {
-        "the", "a", "an", "this", "that", "it", "its", "is", "are", "was",
-        "in", "on", "of", "to", "for", "with", "and", "or", "at", "by", "from",
-        "image", "picture", "photo", "icon", "sticker", "emoji", "symbol",
+        "the", "a", "an", "this", "that", "it", "its", "is", "are", "was", "am", "im",
+        "in", "on", "of", "to", "for", "with", "and", "or", "at", "by", "from", "but",
+        "image", "picture", "photo", "photograph", "icon", "sticker", "emoji", "symbol",
         "graphic", "logo", "illustration", "drawing", "shows", "show", "depicts",
-        "depict", "contains", "contain", "there", "here", "looks", "like",
-        "simple", "small", "big", "black", "white", "color", "colored",
+        "depict", "contains", "contain", "there", "here", "looks", "like", "shown",
+        "simple", "single", "small", "big", "black", "white", "color", "colored",
+        "sorry", "not", "sure", "cannot", "cant", "human", "ai", "model", "text",
     }
     words = [
         re.sub(r"[^a-z0-9_-]", "", w.lower())
@@ -233,9 +268,10 @@ def tag_emoji_with_smolvlm(
     meaningful = [w for w in words if len(w) >= 2 and w not in _STOP]
     tok = meaningful[0] if meaningful else next((w for w in words if len(w) >= 2), "")
     if tok:
+        short_desc = " ".join(meaningful[:3]) if meaningful else tok
         return {
             "tag": tok[:24],
-            "meaning": (cleaned_raw[:140] or tok),
+            "meaning": short_desc[:120],
             "model": SMOLVLM_MODEL_ID,
         }
     return {

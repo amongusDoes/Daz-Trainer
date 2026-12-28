@@ -23,6 +23,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
+from sandbox import get_sandbox_health, run_ephemeral_task, verify_sandbox_auth
 from vision import analyze_image_with_vision, get_vision_config, is_vision_configured, tag_emoji_with_vision
 
 logging.basicConfig(
@@ -31,7 +32,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("DazTrainer")
 
-BOT_VERSION = "v1.3 (Bot-to-Bot + Standalone Trainer + OpenAI-Compatible Vision)"
+BOT_VERSION = "v1.4 (Ephemeral Task Sandbox + OpenAI-Compatible Vision + Trainer)"
+_MAX_SANDBOX_BODY_BYTES = 4 * 1024 * 1024
 _MAX_VISION_BODY_BYTES = 12 * 1024 * 1024
 _BOT_CONSECUTIVE_TURNS: dict[int, int] = {}
 
@@ -47,6 +49,9 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/sandbox/health":
+            self._send_json(200, {"status": "ok", **get_sandbox_health()})
+            return
         if path == "/vision/health":
             try:
                 cwd_free = round(shutil.disk_usage(".").free / (1024 * 1024), 1)
@@ -77,11 +82,46 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "vision_analyze_endpoint": "/vision/analyze",
                 "vision_model": get_vision_config()[2],
                 "vision_loaded": is_vision_configured(),
+                "sandbox_endpoint": "/sandbox/run",
+                "sandbox_health_endpoint": "/sandbox/health",
+                "sandbox_enabled": get_sandbox_health()["enabled"],
+                "sandbox_auth_configured": get_sandbox_health()["auth_configured"],
             },
         )
 
     def do_POST(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/sandbox/run":
+            ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
+            if not ok_auth:
+                self._send_json(auth_code, {"status": "error", "ok": False, "error": auth_err})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"status": "error", "ok": False, "error": "Invalid Content-Length"})
+                return
+            if content_len <= 0 or content_len > _MAX_SANDBOX_BODY_BYTES:
+                self._send_json(400, {"status": "error", "ok": False, "error": "Invalid sandbox request body size"})
+                return
+            try:
+                raw_body = self.rfile.read(content_len)
+                data = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._send_json(400, {"status": "error", "ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            res = run_ephemeral_task(
+                command=str(data.get("command") or ""),
+                code=str(data.get("code") or ""),
+                files=data.get("files") if isinstance(data.get("files"), list) else None,
+                return_files=data.get("return_files") if isinstance(data.get("return_files"), list) else None,
+                timeout=data.get("timeout", 30),
+            )
+            self._send_json(200 if res.get("ok") else 200, {"status": "ok" if res.get("ok") else "error", **res})
+            return
+
         if path not in {"/vision/tag-emoji", "/vision/analyze"}:
             self._send_json(404, {"status": "error", "error": "Not found"})
             return

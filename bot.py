@@ -23,6 +23,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
+from activity import DASHBOARD_HTML, get_activity_events, record_activity
 from sandbox import get_sandbox_health, run_ephemeral_task, verify_sandbox_auth
 from vision import analyze_image_with_vision, get_vision_config, is_vision_configured, tag_emoji_with_vision
 
@@ -49,6 +50,24 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/dashboard":
+            payload = DASHBOARD_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if path == "/activity/feed":
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path or "").query)
+            kind = (qs.get("kind") or ["all"])[0]
+            try:
+                limit = int((qs.get("limit") or ["80"])[0])
+            except Exception:
+                limit = 80
+            self._send_json(200, {"status": "ok", "events": get_activity_events(kind=kind, limit=limit)})
+            return
         if path == "/sandbox/health":
             self._send_json(200, {"status": "ok", **get_sandbox_health()})
             return
@@ -86,11 +105,29 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "sandbox_health_endpoint": "/sandbox/health",
                 "sandbox_enabled": get_sandbox_health()["enabled"],
                 "sandbox_auth_configured": get_sandbox_health()["auth_configured"],
+                "dashboard_url": "/dashboard",
             },
         )
 
     def do_POST(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/activity/log":
+            ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
+            if not ok_auth:
+                self._send_json(auth_code, {"status": "error", "ok": False, "error": auth_err})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(content_len).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._send_json(400, {"status": "error", "ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            ev = record_activity(str(data.get("kind") or "repair"), data)
+            self._send_json(200, {"status": "ok", "ok": True, "event": ev})
+            return
+
         if path == "/sandbox/run":
             ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
             if not ok_auth:
@@ -119,7 +156,17 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 return_files=data.get("return_files") if isinstance(data.get("return_files"), list) else None,
                 timeout=data.get("timeout", 30),
             )
-            self._send_json(200 if res.get("ok") else 200, {"status": "ok" if res.get("ok") else "error", **res})
+            record_activity("sandbox", {
+                "ok": bool(res.get("ok")),
+                "run_id": res.get("run_id", ""),
+                "command": (str(data.get("command") or "") or (str(data.get("code") or "").splitlines()[0] if str(data.get("code") or "").strip() else ""))[:240],
+                "exit_code": res.get("exit_code"),
+                "duration_ms": res.get("duration_ms"),
+                "files": [str(f.get("path")) for f in (res.get("created_files") or []) if isinstance(f, dict)][:10],
+                "stdout": str(res.get("stdout") or "")[:1000],
+                "stderr": str(res.get("stderr") or res.get("error") or "")[:600],
+            })
+            self._send_json(200, {"status": "ok" if res.get("ok") else "error", **res})
             return
 
         if path not in {"/vision/tag-emoji", "/vision/analyze"}:

@@ -78,7 +78,7 @@ class MemoryStore:
         from psycopg2.pool import ThreadedConnectionPool
 
         self._pg_pool = ThreadedConnectionPool(
-            minconn=1,
+            minconn=0,
             maxconn=6,
             dsn=self.database_url,
             cursor_factory=RealDictCursor,

@@ -23,7 +23,7 @@ from telegram.ext import (
 from config import Config
 from memory import MemoryStore
 from trainer import TrainerBot
-from activity import DASHBOARD_HTML, get_activity_events, get_repair_lessons, get_stats, record_activity
+from activity import DASHBOARD_HTML, get_activity_events, get_discussions, get_repair_lessons, get_stats, record_activity
 from sandbox import get_sandbox_health, run_ephemeral_task, verify_sandbox_auth
 from vision import analyze_image_with_vision, get_vision_config, is_vision_configured, tag_emoji_with_vision
 
@@ -72,7 +72,18 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "stats": get_stats(),
                 "events": get_activity_events(kind=kind, limit=limit, q=q),
                 "lessons": get_repair_lessons(q=q, limit=40),
+                "discussions": get_discussions(q=q, limit=30),
             })
+            return
+        if path == "/activity/discussions":
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path or "").query)
+            q = (qs.get("q") or [""])[0]
+            try:
+                limit = int((qs.get("limit") or ["30"])[0])
+            except Exception:
+                limit = 30
+            self._send_json(200, {"status": "ok", "discussions": get_discussions(limit=limit, q=q)})
             return
         if path == "/activity/lessons":
             from urllib.parse import parse_qs, urlparse

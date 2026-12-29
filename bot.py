@@ -71,14 +71,15 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "stats": get_stats(),
                 "events": get_activity_events(kind=kind, limit=limit, q=q),
-                "lessons": get_repair_lessons(limit=40),
+                "lessons": get_repair_lessons(q=q, limit=40),
             })
             return
         if path == "/activity/lessons":
             from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path or "").query)
             act = (qs.get("action") or [""])[0]
-            self._send_json(200, {"status": "ok", "lessons": get_repair_lessons(action=act, limit=15)})
+            err_q = (qs.get("error") or [""])[0]
+            self._send_json(200, {"status": "ok", "lessons": get_repair_lessons(action=act, error=err_q, limit=15)})
             return
         if path == "/sandbox/health":
             self._send_json(200, {"status": "ok", **get_sandbox_health()})

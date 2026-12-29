@@ -366,17 +366,14 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 // Safe XSS-escaped mini-Markdown renderer for rich chat bubbles
 function renderRich(raw) {
   const src = String(raw ?? "");
-  const parts = src.split(/```([a-zA-Z0-9_-]*)
-?([\s\S]*?)```/g);
+  const parts = src.split(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g);
   let html = "";
   for (let i = 0; i < parts.length; i += 3) {
     let text = esc(parts[i] || "");
-    text = text.replace(/`([^`
-]+)`/g, "<code>$1</code>");
+    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     text = text.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
     text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-    const lines = text.split(/
-/);
+    const lines = text.split(/\n/);
     let out = "", inUl = false;
     for (const ln of lines) {
       if (/^\s*[-*]\s+/.test(ln)) {
@@ -391,9 +388,7 @@ function renderRich(raw) {
     html += out;
     if (i + 2 < parts.length) {
       const lang = parts[i + 1] ? ` title="${esc(parts[i + 1])}"` : "";
-      html += `<pre${lang}>${esc((parts[i + 2] || "").replace(/^
-|
-$/g, ""))}</pre>`;
+      html += `<pre${lang}>${esc((parts[i + 2] || "").replace(/^\n|\n$/g, ""))}</pre>`;
     }
   }
   return html || "<p></p>";

@@ -7,6 +7,7 @@ discussion threads in memory + bounded local JSONL files under /tmp (ZERO Neon C
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -19,12 +20,18 @@ _LOCK = threading.Lock()
 _MAX_EVENTS = 150
 _MAX_LESSONS = 40
 _MAX_DISCUSSIONS = 40
+_MAX_REVISIONS = 30
 _LOG_PATH = Path("/tmp/daz_activity.jsonl")
 _LESSONS_PATH = Path("/tmp/daz_repair_lessons.jsonl")
 _DISCUSSIONS_PATH = Path("/tmp/daz_repair_discussions.jsonl")
+_REVISIONS_PATH = Path("/tmp/daz_shadow_revisions.jsonl")
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=_MAX_EVENTS)
 _LESSONS: deque[dict[str, Any]] = deque(maxlen=_MAX_LESSONS)
 _DISCUSSIONS: deque[dict[str, Any]] = deque(maxlen=_MAX_DISCUSSIONS)
+_REVISIONS: deque[dict[str, Any]] = deque(maxlen=_MAX_REVISIONS)
+_PG_BACKUP_TIMER: threading.Timer | None = None
+_PG_LOCK = threading.Lock()
+_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 _BLOCKED_KEYS = {"secret", "token", "api_key", "authorization"}
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _STOPWORDS = {"the", "and", "for", "with", "not", "can", "from", "that", "this", "bad", "request", "error", "failed"}
@@ -72,6 +79,118 @@ def _load_jsonl(path: Path, target: deque[dict[str, Any]], limit: int) -> None:
 _load_jsonl(_LOG_PATH, _EVENTS, _MAX_EVENTS)
 _load_jsonl(_LESSONS_PATH, _LESSONS, _MAX_LESSONS)
 _load_jsonl(_DISCUSSIONS_PATH, _DISCUSSIONS, _MAX_DISCUSSIONS)
+_load_jsonl(_REVISIONS_PATH, _REVISIONS, _MAX_REVISIONS)
+
+
+def _pg_connect():
+    if not _DATABASE_URL:
+        return None
+    import psycopg2
+    return psycopg2.connect(_DATABASE_URL, connect_timeout=6)
+
+
+def _restore_from_pg() -> None:
+    """One-time startup restore from Postgres if /tmp JSONL cache is empty (0 CU during polling)."""
+    if not _DATABASE_URL:
+        return
+    try:
+        conn = _pg_connect()
+        if not conn:
+            return
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS daz_activity_kv (
+                        key TEXT PRIMARY KEY,
+                        payload JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                cur.execute("SELECT key, payload FROM daz_activity_kv WHERE key IN ('discussions','lessons','revisions')")
+                rows = cur.fetchall()
+            conn.commit()
+        finally:
+            conn.close()
+        with _LOCK:
+            for k, payload in (rows or []):
+                if not isinstance(payload, list) or not payload:
+                    continue
+                if k == "discussions" and not _DISCUSSIONS:
+                    for item in payload[:_MAX_DISCUSSIONS]:
+                        if isinstance(item, dict):
+                            _DISCUSSIONS.append(item)
+                    _save_jsonl(_DISCUSSIONS_PATH, list(_DISCUSSIONS))
+                elif k == "lessons" and not _LESSONS:
+                    for item in payload[:_MAX_LESSONS]:
+                        if isinstance(item, dict):
+                            _LESSONS.append(item)
+                    _save_jsonl(_LESSONS_PATH, list(_LESSONS))
+                elif k == "revisions" and not _REVISIONS:
+                    for item in payload[:_MAX_REVISIONS]:
+                        if isinstance(item, dict):
+                            _REVISIONS.append(item)
+                    _save_jsonl(_REVISIONS_PATH, list(_REVISIONS))
+    except Exception:
+        pass
+
+
+def _flush_backup_to_pg() -> None:
+    if not _DATABASE_URL:
+        return
+    with _LOCK:
+        snap = {
+            "discussions": list(_DISCUSSIONS)[:_MAX_DISCUSSIONS],
+            "lessons": list(_LESSONS)[:_MAX_LESSONS],
+            "revisions": list(_REVISIONS)[:_MAX_REVISIONS],
+        }
+    try:
+        conn = _pg_connect()
+        if not conn:
+            return
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS daz_activity_kv (
+                        key TEXT PRIMARY KEY,
+                        payload JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                for k, val in snap.items():
+                    cur.execute(
+                        """
+                        INSERT INTO daz_activity_kv (key, payload, updated_at)
+                        VALUES (%s, %s::jsonb, NOW())
+                        ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+                        """,
+                        (k, json.dumps(val, ensure_ascii=False)),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _schedule_pg_backup() -> None:
+    """Debounced write-through backup to Postgres so Neon auto-suspends cleanly."""
+    global _PG_BACKUP_TIMER
+    if not _DATABASE_URL:
+        return
+    with _PG_LOCK:
+        if _PG_BACKUP_TIMER is not None:
+            _PG_BACKUP_TIMER.cancel()
+        t = threading.Timer(3.0, _flush_backup_to_pg)
+        t.daemon = True
+        _PG_BACKUP_TIMER = t
+        t.start()
+
+
+threading.Thread(target=_restore_from_pg, daemon=True).start()
 
 
 def _save_jsonl(path: Path, items: list[dict[str, Any]]) -> None:
@@ -132,7 +251,31 @@ def record_activity(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 _DISCUSSIONS.appendleft(thread)
             _save_jsonl(_DISCUSSIONS_PATH, list(_DISCUSSIONS)[:_MAX_DISCUSSIONS])
+        _schedule_pg_backup()
         return thread
+
+    # Dedicated path for Shadow-Intent daily/weekly revisions
+    if k == "revision":
+        period = "weekly" if str(clean.get("period") or "daily").lower().startswith("w") else "daily"
+        note = str(clean.get("note") or "").strip()[:1200]
+        if not note:
+            return {"ok": False, "error": "empty note"}
+        rev = {
+            "revision_id": str(clean.get("revision_id") or f"rev_{period}_{int(time.time() * 1000)}")[:64],
+            "ts": now_ts,
+            "epoch": time.time(),
+            "period": period,
+            "note": note,
+            "messages_seen": int(clean.get("messages_seen") or 0),
+            "chats_updated": int(clean.get("chats_updated") or 0),
+            "model": str(clean.get("model") or "")[:80],
+            "source": str(clean.get("source") or "auto")[:24],
+        }
+        with _LOCK:
+            _REVISIONS.appendleft(rev)
+            _save_jsonl(_REVISIONS_PATH, list(_REVISIONS)[:_MAX_REVISIONS])
+        _schedule_pg_backup()
+        return rev
 
     if k == "repair" and not clean.get("category"):
         clean["category"] = classify_error(str(clean.get("error") or ""), str(clean.get("failed_action") or ""))
@@ -176,6 +319,8 @@ def record_activity(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
                     "fails": 0,
                 })
                 _save_jsonl(_LESSONS_PATH, list(_LESSONS)[:_MAX_LESSONS])
+    if k == "repair" and clean.get("error"):
+        _schedule_pg_backup()
     return event
 
 
@@ -198,6 +343,59 @@ def get_discussions(limit: int = 30, q: str = "") -> list[dict[str, Any]]:
         ql = q.strip().lower()
         items = [d for d in items if ql in json.dumps(d, ensure_ascii=False).lower()]
     return items[: max(1, min(40, int(limit)))]
+
+
+def get_revisions(limit: int = 30, period: str = "", q: str = "") -> list[dict[str, Any]]:
+    with _LOCK:
+        items = [dict(r) for r in _REVISIONS]
+    if period in {"daily", "weekly"}:
+        items = [r for r in items if r.get("period") == period]
+    if q:
+        ql = q.strip().lower()
+        items = [r for r in items if ql in json.dumps(r, ensure_ascii=False).lower()]
+    return items[: max(1, min(_MAX_REVISIONS, int(limit)))]
+
+
+def apply_revision_to_pg(period: str, note: str, source: str = "edit") -> dict[str, Any]:
+    """Update shadow_intent_<period> in shared Postgres memories table across known chats, and record revision."""
+    p = "weekly" if str(period).lower().startswith("w") else "daily"
+    clean_note = str(note or "").strip()[:1200]
+    if not clean_note:
+        return {"ok": False, "error": "Note cannot be empty"}
+    chats_updated = 0
+    if _DATABASE_URL:
+        try:
+            conn = _pg_connect()
+            if conn:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT DISTINCT chat_id FROM memories WHERE key IN ('shadow_intent_daily','shadow_intent_weekly')"
+                        )
+                        cids = [r[0] for r in (cur.fetchall() or [])]
+                        mem_key = f"shadow_intent_{p}"
+                        for cid in cids:
+                            cur.execute(
+                                """
+                                INSERT INTO memories (chat_id, key, value, updated_at)
+                                VALUES (%s, %s, %s, NOW())
+                                ON CONFLICT (chat_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                                """,
+                                (cid, mem_key, clean_note[:800]),
+                            )
+                            chats_updated += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception as exc:
+            return {"ok": False, "error": f"DB update failed: {exc}"}
+    rev = record_activity("revision", {
+        "period": p,
+        "note": clean_note,
+        "chats_updated": chats_updated,
+        "source": source,
+    })
+    return {"ok": True, "revision": rev, "chats_updated": chats_updated}
 
 
 def get_repair_lessons(action: str = "", error: str = "", q: str = "", limit: int = 20) -> list[dict[str, Any]]:
@@ -255,6 +453,7 @@ def get_stats() -> dict[str, Any]:
         "avg_retries_to_fix": avg_retries,
         "lessons_count": len(les),
         "discussions_count": len(dis),
+        "revisions_count": len(_REVISIONS),
         "by_category": dict(cats.most_common(6)),
     }
 
@@ -335,6 +534,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .msg-body a { color:#79c0ff; text-decoration:underline; }
   .msg-body pre { margin:6px 0; font-size:0.75rem; }
   .toggle-hint { font-size:0.74rem; color:var(--muted); }
+  .kind.rev-daily { background:#102f4d; color:#79c0ff; }
+  .kind.rev-weekly { background:#2a1f45; color:#d8b4fe; }
+  .btn-sm { background:var(--card2); border:1px solid var(--border); color:var(--fg); padding:4px 10px; border-radius:7px; font-size:0.76rem; cursor:pointer; margin-right:6px; margin-top:8px; }
+  .btn-sm:hover { border-color:var(--accent); }
+  textarea.rev-edit { width:100%; min-height:92px; background:#090d12; border:1px solid var(--border); color:var(--fg); border-radius:8px; padding:8px; font-size:0.82rem; margin-top:8px; font-family:inherit; }
 </style>
 </head>
 <body>
@@ -353,6 +557,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <button class="tab" data-kind="repair">Self-Repairs</button>
   <button class="tab" data-kind="sandbox">Sandbox Runs</button>
   <button class="tab" data-kind="lessons">Learned Fixes</button>
+  <button class="tab" data-kind="revisions">Shadow Revisions</button>
   <input class="search" id="searchBox" placeholder="Filter discussions & logs…">
   <span class="right"><span id="updatedAt">Auto-refresh 10s</span> <button class="tab" id="refreshBtn">↻</button></span>
 </div>
@@ -411,6 +616,44 @@ window.toggleThread = id => {
   if (openThreads.has(id)) openThreads.delete(id); else openThreads.add(id);
   const el = document.getElementById("chat_" + id);
   if (el) el.classList.toggle("collapsed");
+};
+let _revsCache = [];
+function getAdminSecret() {
+  let s = sessionStorage.getItem("daz_admin_secret") || "";
+  if (!s) {
+    s = prompt("Enter SANDBOX_SECRET to save/roll back Shadow Revisions (stored only in this browser tab):") || "";
+    if (s) sessionStorage.setItem("daz_admin_secret", s.trim());
+  }
+  return s.trim();
+}
+window.toggleRevEdit = idx => {
+  const el = document.getElementById("rev_edit_" + idx);
+  if (el) el.style.display = el.style.display === "none" ? "block" : "none";
+};
+window.saveRev = async (idx, source) => {
+  const r = _revsCache[idx];
+  if (!r) return;
+  const noteEl = document.getElementById("rev_txt_" + idx);
+  const note = source === "rollback" ? r.note : (noteEl ? noteEl.value.trim() : "");
+  if (!note) { alert("Note cannot be empty."); return; }
+  const secret = getAdminSecret();
+  if (!secret) return;
+  try {
+    const res = await fetch("/activity/revisions/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + secret },
+      body: JSON.stringify({ period: r.period, note, source })
+    });
+    const j = await res.json();
+    if (!res.ok || !j.ok) {
+      if (res.status === 401 || res.status === 403) sessionStorage.removeItem("daz_admin_secret");
+      alert("Save failed: " + (j.error || res.status));
+      return;
+    }
+    load();
+  } catch (e) {
+    alert("Request failed: " + e);
+  }
 };
 window.jumpThread = id => {
   currentKind = "discussions";
@@ -489,6 +732,31 @@ async function load() {
             const pct = l.success_pct ?? Math.round(((l.hits || 1) / Math.max(1, (l.hits || 1) + (l.fails || 0))) * 100);
             const cat = l.category ? `<span class="kind cat">${esc(l.category)}</span>` : "";
             return `<div class="card"><div class="row"><span class="kind lesson">Lesson · ${esc(l.action)}</span>${cat}<span class="ts">ok ${esc(l.hits || 1)}× · fail ${esc(l.fails || 0)}× (${pct}%) · ${esc(l.ts)}</span></div><pre>When: ${esc(l.error_pattern)}</pre><div class="meta">Fix applied: <code>${esc(l.fix)}</code></div></div>`;
+          }).join("");
+    } else if (currentKind === "revisions") {
+      const rs = a.revisions || [];
+      _revsCache = rs;
+      feed.innerHTML = !rs.length
+        ? `<div class="empty">No Shadow-Intent revisions logged yet. Run <code>/revise</code> in Telegram to create the first one!</div>`
+        : rs.map((r, i) => {
+            const pCls = r.period === "weekly" ? "rev-weekly" : "rev-daily";
+            const srcTag = `<span class="kind cat">${esc(r.source || "auto")}</span>`;
+            const meta = `${esc(r.chats_updated || 0)} chats · ${esc(r.messages_seen || 0)} msgs` + (r.model ? ` · ${esc(r.model)}` : "");
+            return `<div class="card">
+              <div class="row">
+                <div><span class="kind ${pCls}">${esc((r.period || "daily").toUpperCase())}</span> ${srcTag} <span class="toggle-hint">${meta}</span></div>
+                <span class="ts">${esc(r.ts)}</span>
+              </div>
+              <div class="msg-body">${renderRich(r.note)}</div>
+              <div>
+                <button class="btn-sm" onclick="toggleRevEdit(${i})">Edit</button>
+                ${i > 0 ? `<button class="btn-sm" onclick="saveRev(${i}, 'rollback')">Roll back to this</button>` : ""}
+              </div>
+              <div id="rev_edit_${i}" style="display:none">
+                <textarea class="rev-edit" id="rev_txt_${i}">${esc(r.note)}</textarea>
+                <button class="btn-sm" onclick="saveRev(${i}, 'edit')">Save &amp; apply to chats</button>
+              </div>
+            </div>`;
           }).join("");
     } else {
       const events = a.events || [];

@@ -8,6 +8,8 @@ import shutil
 import sys
 import requests
 import threading
+import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import Update
@@ -147,6 +149,54 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = (self.path or "/").split("?", 1)[0].rstrip("/") or "/"
+        if path == "/daz/autosleep":
+            ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
+            if not ok_auth:
+                self._send_json(auth_code, {"status": "error", "ok": False, "error": auth_err})
+                return
+            cfg = _ACTIVE_CONFIG
+            if cfg is None:
+                self._send_json(503, {"status": "error", "ok": False, "error": "Trainer config not initialized"})
+                return
+            try:
+                _render_api_call(cfg, "POST", "/suspend")
+                record_activity("sleep", {"ok": True, "action": "auto_sleep", "note": "Suspended Daz after idle timeout"})
+                self._send_json(200, {"status": "ok", "ok": True, "suspended": True})
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "ok": False, "error": str(exc)})
+            return
+
+        if path == "/daz/wake":
+            ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
+            if not ok_auth:
+                self._send_json(auth_code, {"status": "error", "ok": False, "error": auth_err})
+                return
+            started = _trigger_wake_async(None)
+            self._send_json(200, {"status": "ok", "ok": True, "waking": True, "started": started})
+            return
+
+        if path == "/daz/webhook":
+            if _DAZ_WEBHOOK_SECRET:
+                got_tok = str(self.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+                if got_tok != _DAZ_WEBHOOK_SECRET:
+                    self._send_json(401, {"status": "error", "ok": False, "error": "Invalid webhook secret"})
+                    return
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                upd = json.loads(self.rfile.read(content_len).decode("utf-8"))
+                if not isinstance(upd, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._send_json(400, {"status": "error", "ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+            if _forward_update_to_daz(upd, timeout=3):
+                self._send_json(200, {"ok": True, "forwarded": True})
+            else:
+                threading.Thread(target=_send_wake_typing, args=(upd,), daemon=True).start()
+                started = _trigger_wake_async(upd)
+                self._send_json(200, {"ok": True, "queued": True, "wake_started": started})
+            return
+
         if path == "/activity/revisions/save":
             ok_auth, auth_code, auth_err = verify_sandbox_auth(self.headers)
             if not ok_auth:
@@ -473,6 +523,95 @@ async def cmd_train(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 
+
+_ACTIVE_CONFIG: "Config | None" = None
+_WAKE_LOCK = threading.Lock()
+_WAKE_INFLIGHT = False
+_WAKE_QUEUE: "deque[dict]" = deque(maxlen=25)
+_DAZ_BOT_URL = os.getenv("DAZ_BOT_URL", "https://daz-bot-6zui.onrender.com").strip().rstrip("/")
+_DAZ_BOT_TOKEN = os.getenv("DAZ_BOT_TOKEN", "").strip()
+_DAZ_WEBHOOK_SECRET = os.getenv("DAZ_WEBHOOK_SECRET", "").strip()
+_DAZ_SHARED_SECRET = os.getenv("SANDBOX_SECRET", "").strip() or os.getenv("DAZ_SECRET", "").strip()
+
+
+def _forward_update_to_daz(update_json: dict, timeout: int = 4) -> bool:
+    if not _DAZ_BOT_URL:
+        return False
+    headers = {"Content-Type": "application/json"}
+    if _DAZ_SHARED_SECRET:
+        headers["Authorization"] = f"Bearer {_DAZ_SHARED_SECRET}"
+    try:
+        r = requests.post(f"{_DAZ_BOT_URL}/telegram/webhook", json=update_json, headers=headers, timeout=timeout)
+        return 200 <= r.status_code < 300
+    except Exception:
+        return False
+
+
+def _send_wake_typing(update_json: dict) -> None:
+    if not _DAZ_BOT_TOKEN:
+        return
+    try:
+        msg = update_json.get("message") or update_json.get("edited_message") or {}
+        cid = (msg.get("chat") or {}).get("id")
+        if cid is not None:
+            requests.post(
+                f"https://api.telegram.org/bot{_DAZ_BOT_TOKEN}/sendChatAction",
+                json={"chat_id": cid, "action": "typing"},
+                timeout=3,
+            )
+    except Exception:
+        pass
+
+
+def _wake_daz_and_flush() -> None:
+    global _WAKE_INFLIGHT
+    try:
+        cfg = _ACTIVE_CONFIG
+        if cfg is not None:
+            try:
+                _start_daz_on_render(cfg)
+                record_activity("wake", {"ok": True, "action": "auto_wake", "note": "Triggered Render resume + deploy"})
+            except Exception as exc:
+                logger.warning("Auto-wake Render call failed: %s", exc)
+        # Poll Daz /health until awake (up to ~120s)
+        awake = False
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            time.sleep(4)
+            try:
+                hr = requests.get(f"{_DAZ_BOT_URL}/health", timeout=4)
+                if hr.status_code == 200:
+                    awake = True
+                    break
+            except Exception:
+                continue
+        if awake:
+            # Flush queued Telegram updates in original order
+            while True:
+                with _WAKE_LOCK:
+                    if not _WAKE_QUEUE:
+                        break
+                    item = _WAKE_QUEUE.popleft()
+                _forward_update_to_daz(item, timeout=6)
+    finally:
+        with _WAKE_LOCK:
+            _WAKE_INFLIGHT = False
+
+
+def _trigger_wake_async(update_json: dict | None = None) -> bool:
+    global _WAKE_INFLIGHT
+    started = False
+    with _WAKE_LOCK:
+        if update_json is not None:
+            _WAKE_QUEUE.append(update_json)
+        if not _WAKE_INFLIGHT:
+            _WAKE_INFLIGHT = True
+            started = True
+    if started:
+        threading.Thread(target=_wake_daz_and_flush, daemon=True).start()
+    return started
+
+
 def _render_api_call(config: Config, method: str, suffix: str = "") -> dict:
     if not config.render_api_key:
         raise RuntimeError("RENDER_API_KEY is not configured.")
@@ -659,7 +798,9 @@ def main() -> None:
     if port_raw.isdigit():
         _start_health_server(int(port_raw))
 
+    global _ACTIVE_CONFIG
     config = Config()
+    _ACTIVE_CONFIG = config
     config.validate()
     memory = MemoryStore(config.db_path, database_url=config.database_url)
     trainer = TrainerBot(config, memory)

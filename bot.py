@@ -191,6 +191,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 return
             if _forward_update_to_daz(upd, timeout=3):
                 self._send_json(200, {"ok": True, "forwarded": True})
+            elif not _should_wake_for_update(upd):
+                self._send_json(200, {"ok": True, "ignored_while_sleeping": True})
             else:
                 threading.Thread(target=_send_wake_typing, args=(upd,), daemon=True).start()
                 started = _trigger_wake_async(upd)
@@ -532,6 +534,34 @@ _DAZ_BOT_URL = os.getenv("DAZ_BOT_URL", "https://daz-bot-6zui.onrender.com").str
 _DAZ_BOT_TOKEN = os.getenv("DAZ_BOT_TOKEN", "").strip()
 _DAZ_WEBHOOK_SECRET = os.getenv("DAZ_WEBHOOK_SECRET", "").strip()
 _DAZ_SHARED_SECRET = os.getenv("SANDBOX_SECRET", "").strip() or os.getenv("DAZ_SECRET", "").strip()
+
+
+_DAZ_BOT_USERNAME = os.getenv("DAZ_BOT_USERNAME", "").strip().lstrip("@").lower()
+
+
+def _should_wake_for_update(update_json: dict) -> bool:
+    """Smart wake filter: only wake Render if a DM, reply to Daz, @mention, 'daz', or /command."""
+    msg = update_json.get("message") or update_json.get("edited_message") or {}
+    if not isinstance(msg, dict) or not msg:
+        return False
+    chat = msg.get("chat") or {}
+    if str(chat.get("type") or "").lower() == "private":
+        return True
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    low = text.lower()
+    if low.startswith("/"):
+        return True
+    if "daz" in low:
+        return True
+    if _DAZ_BOT_USERNAME and f"@{_DAZ_BOT_USERNAME}" in low:
+        return True
+    rt = msg.get("reply_to_message") or {}
+    rt_from = rt.get("from") or {}
+    if isinstance(rt_from, dict) and rt_from.get("is_bot"):
+        rt_un = str(rt_from.get("username") or "").strip().lower()
+        if not _DAZ_BOT_USERNAME or rt_un == _DAZ_BOT_USERNAME:
+            return True
+    return False
 
 
 def _forward_update_to_daz(update_json: dict, timeout: int = 4) -> bool:
